@@ -9,6 +9,8 @@ export default defineConfig({
     tailwindcss(),
     VitePWA({
       registerType: 'autoUpdate',
+      includeAssets: ['favicon.svg'],
+      workbox: { cleanupOutdatedCaches: true },
       manifest: {
         name: 'BalanceOS',
         short_name: 'BalanceOS',
@@ -19,12 +21,12 @@ export default defineConfig({
         orientation: 'portrait',
         icons: [
           {
-            src: '/vite.svg',
+            src: '/favicon.svg',
             sizes: '192x192',
             type: 'image/svg+xml',
           },
           {
-            src: '/vite.svg',
+            src: '/favicon.svg',
             sizes: '512x512',
             type: 'image/svg+xml',
           },
