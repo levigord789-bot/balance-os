@@ -1,0 +1,1309 @@
+import React, { useState, useEffect, useMemo, useRef } from 'react';
+import { supabase } from '../supabaseClient';
+import {
+  Lock,
+  Eye,
+  EyeOff,
+  Smartphone,
+  ChevronRight,
+  ChevronLeft,
+  ImagePlus,
+  X,
+  Share2,
+  Trash2,
+  Loader2,
+  Check,
+  Copy,
+} from 'lucide-react';
+import {
+  VAULT_CATEGORIES,
+  bufToBase64,
+  base64ToBuf,
+  deriveVaultKey,
+  encryptJsonWithKey,
+  decryptJsonWithKey,
+  encryptBytesWithKey,
+  decryptBytesToBlobAndUrl,
+  compressImageToBuffer,
+} from '../utils/balanceHelpers';
+
+export default function VaultSection({
+  session,
+  darkMode,
+  cardBg,
+  subText,
+  vaultRows,
+  setVaultRows,
+  vaultKey,
+  setVaultKey,
+  lockVaultImmediately,
+  registeredDevices,
+  setShowDevicesModal,
+  setDeviceStatusMsg,
+  activeHouseholdId,
+}) {
+  const [vaultPassInput, setVaultPassInput] = useState('');
+  const [vaultConfirmInput, setVaultConfirmInput] = useState('');
+  const [showVaultPass, setShowVaultPass] = useState(false);
+  const [vaultUnlocking, setVaultUnlocking] = useState(false);
+  const [vaultError, setVaultError] = useState('');
+  const [vaultAttempts, setVaultAttempts] = useState(0);
+  const [vaultLockedUntil, setVaultLockedUntil] = useState(0);
+  const [lockoutSecondsLeft, setLockoutSecondsLeft] = useState(0);
+  const [showVaultResetConfirm, setShowVaultResetConfirm] = useState(false);
+  const [vaultResetText, setVaultResetText] = useState('');
+
+  const [selectedVaultCategory, setSelectedVaultCategory] = useState(null);
+  const [activeVaultItemId, setActiveVaultItemId] = useState(null);
+  const [decryptedVaultView, setDecryptedVaultView] = useState(null);
+  const [decryptingVaultItem, setDecryptingVaultItem] = useState(false);
+  const [copiedVaultField, setCopiedVaultField] = useState(false);
+  const [confirmDeleteVaultId, setConfirmDeleteVaultId] = useState(null);
+
+  // Add Vault Item Form State
+  const [showAddVaultItem, setShowAddVaultItem] = useState(false);
+  const [newVaultCategory, setNewVaultCategory] = useState('Credit Cards');
+  const [newVaultTitle, setNewVaultTitle] = useState('');
+  const [newVaultNumber, setNewVaultNumber] = useState('');
+  const [newVaultNotes, setNewVaultNotes] = useState('');
+  const [newVaultDraftPhotos, setNewVaultDraftPhotos] = useState([]);
+  const [compressingPhotos, setCompressingPhotos] = useState(false);
+  const [savingVaultItem, setSavingVaultItem] = useState(false);
+  const [addingExtraPhoto, setAddingExtraPhoto] = useState(false);
+
+  const vaultPhotoInputRef = useRef(null);
+  const vaultExtraPhotoInputRef = useRef(null);
+  const openReqIdRef = useRef(0);
+  const copyTimerRef = useRef(null);
+
+  const revokePhotoList = (list) => {
+    if (!Array.isArray(list)) return;
+    list.forEach((p) => {
+      if (p?.url) {
+        try {
+          URL.revokeObjectURL(p.url);
+        } catch {
+          // ignore
+        }
+      }
+    });
+  };
+
+  const revokeDraftList = (list) => {
+    if (!Array.isArray(list)) return;
+    list.forEach((p) => {
+      if (p?.previewUrl && p.previewUrl.startsWith('blob:')) {
+        try {
+          URL.revokeObjectURL(p.previewUrl);
+        } catch {
+          // ignore
+        }
+      }
+    });
+  };
+
+  // Live 1-second lockout countdown
+  useEffect(() => {
+    if (!vaultLockedUntil || Date.now() >= vaultLockedUntil) {
+      setLockoutSecondsLeft(0);
+      return;
+    }
+    const tick = () => {
+      const rem = Math.max(0, Math.ceil((vaultLockedUntil - Date.now()) / 1000));
+      setLockoutSecondsLeft(rem);
+      if (rem === 0) {
+        setVaultLockedUntil(0);
+        setVaultError('');
+      }
+    };
+    tick();
+    const timer = setInterval(tick, 1000);
+    return () => clearInterval(timer);
+  }, [vaultLockedUntil]);
+
+  // Clear local UI & blob URLs whenever vaultKey is cleared or component unmounts
+  useEffect(() => {
+    if (!vaultKey) {
+      openReqIdRef.current += 1;
+      setDecryptedVaultView((prev) => {
+        revokePhotoList(prev?.photoUrls);
+        return null;
+      });
+      setNewVaultDraftPhotos((prev) => {
+        revokeDraftList(prev);
+        return [];
+      });
+      setVaultPassInput('');
+      setVaultConfirmInput('');
+      setSelectedVaultCategory(null);
+      setActiveVaultItemId(null);
+      setShowAddVaultItem(false);
+      setConfirmDeleteVaultId(null);
+    }
+  }, [vaultKey]);
+
+  useEffect(() => {
+    return () => {
+      openReqIdRef.current += 1;
+      if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
+      setDecryptedVaultView((prev) => {
+        revokePhotoList(prev?.photoUrls);
+        return null;
+      });
+      setNewVaultDraftPhotos((prev) => {
+        revokeDraftList(prev);
+        return [];
+      });
+    };
+  }, []);
+
+  const vaultConfigRow = useMemo(
+    () => vaultRows.find((r) => r.category === '__CONFIG__'),
+    [vaultRows]
+  );
+
+  const vaultRecords = useMemo(
+    () => vaultRows.filter((r) => r.category !== '__CONFIG__' && r.category !== '__DEVICES__'),
+    [vaultRows]
+  );
+
+  const handleLockNow = () => {
+    openReqIdRef.current += 1;
+    setDecryptedVaultView((prev) => {
+      revokePhotoList(prev?.photoUrls);
+      return null;
+    });
+    setNewVaultDraftPhotos((prev) => {
+      revokeDraftList(prev);
+      return [];
+    });
+    setVaultPassInput('');
+    setVaultConfirmInput('');
+    setSelectedVaultCategory(null);
+    setActiveVaultItemId(null);
+    setShowAddVaultItem(false);
+    setConfirmDeleteVaultId(null);
+    lockVaultImmediately();
+  };
+
+  const handleSetupVaultPasscode = async (e) => {
+    e.preventDefault();
+    if (vaultUnlocking) return;
+    setVaultError('');
+    if (vaultPassInput.length < 4) {
+      setVaultError('Choose a passcode of at least 4 characters.');
+      return;
+    }
+    if (vaultPassInput !== vaultConfirmInput) {
+      setVaultError('Passcodes do not match.');
+      return;
+    }
+    setVaultUnlocking(true);
+    try {
+      const salt = window.crypto.getRandomValues(new Uint8Array(16));
+      const key = await deriveVaultKey(vaultPassInput, salt);
+      const encrypted = await encryptJsonWithKey(key, { check: 'VAULT_VERIFIED' });
+      const payload = {
+        user_id: session.user.id,
+        category: '__CONFIG__',
+        title: 'Vault Config',
+        encrypted_payload: {
+          salt: bufToBase64(salt),
+          iv: encrypted.iv,
+          data: encrypted.data,
+        },
+        photos: [],
+      };
+      if (activeHouseholdId) payload.household_id = activeHouseholdId;
+
+      let { data, error } = await supabase.from('vault_items').insert(payload).select();
+      if (error && error.code === '42703') {
+        const { household_id: _omit, ...fallbackPayload } = payload;
+        const retry = await supabase.from('vault_items').insert(fallbackPayload).select();
+        data = retry.data;
+        error = retry.error;
+      }
+      if (error) throw error;
+      if (data?.length) setVaultRows((prev) => [...prev, ...data]);
+      setVaultKey(key);
+      setVaultPassInput('');
+      setVaultConfirmInput('');
+    } catch (err) {
+      setVaultError(err.message || 'Could not initialize Vault.');
+    } finally {
+      setVaultUnlocking(false);
+    }
+  };
+
+  const handleUnlockVault = async (e) => {
+    e.preventDefault();
+    if (!vaultConfigRow || vaultUnlocking) return;
+    if (Date.now() < vaultLockedUntil) {
+      const rem = Math.max(1, Math.ceil((vaultLockedUntil - Date.now()) / 1000));
+      setVaultError(`Too many wrong attempts. Locked for ${rem}s.`);
+      return;
+    }
+    setVaultError('');
+    setVaultUnlocking(true);
+    try {
+      const cfg = vaultConfigRow.encrypted_payload;
+      const salt = base64ToBuf(cfg.salt);
+      const key = await deriveVaultKey(vaultPassInput, salt);
+      const decoded = await decryptJsonWithKey(key, { iv: cfg.iv, data: cfg.data });
+      if (decoded?.check !== 'VAULT_VERIFIED') throw new Error('Invalid passcode');
+      setVaultKey(key);
+      setVaultPassInput('');
+      setVaultAttempts(0);
+    } catch (err) {
+      const isWrongPasscode =
+        err?.name === 'OperationError' ||
+        err?.message === 'Invalid passcode' ||
+        err?.name === 'SyntaxError';
+      if (!isWrongPasscode) {
+        setVaultError(err?.message || 'Could not unlock Vault. Please try again.');
+        return;
+      }
+      const nextAttempts = vaultAttempts + 1;
+      setVaultAttempts(nextAttempts);
+      if (nextAttempts >= 5) {
+        setVaultLockedUntil(Date.now() + 60000);
+        setVaultAttempts(0);
+        setVaultError('Too many wrong attempts. Locked for 60s.');
+      } else {
+        setVaultError('Incorrect passcode.');
+      }
+    } finally {
+      setVaultUnlocking(false);
+    }
+  };
+
+  const handleResetVaultCompletely = async () => {
+    if (vaultResetText.trim().toUpperCase() !== 'RESET' || !session?.user) return;
+    try {
+      const rowsToClear = vaultRows.filter((r) => r.category !== '__DEVICES__');
+      const allPaths = rowsToClear.flatMap((r) =>
+        Array.isArray(r.photos) ? r.photos.map((p) => p.path).filter(Boolean) : []
+      );
+      if (allPaths.length > 0) {
+        await supabase.storage.from('vault-files').remove(allPaths);
+      }
+      await supabase
+        .from('vault_items')
+        .delete()
+        .eq('user_id', session.user.id)
+        .neq('category', '__DEVICES__');
+      setVaultRows((prev) => prev.filter((r) => r.category === '__DEVICES__'));
+      setShowVaultResetConfirm(false);
+      setVaultResetText('');
+      setVaultError('');
+      handleLockNow();
+    } catch (err) {
+      setVaultError(err.message || 'Could not reset Vault.');
+    }
+  };
+
+  const handlePickVaultDraftPhotos = async (e) => {
+    const files = Array.from(e.target.files || []);
+    e.target.value = '';
+    if (!files.length || compressingPhotos) return;
+    setCompressingPhotos(true);
+    setVaultError('');
+    try {
+      // Strictly sequential compression to prevent mobile Safari/Chrome RAM spikes
+      const baseCount = newVaultDraftPhotos.length;
+      for (let idx = 0; idx < files.length; idx++) {
+        const { buffer, previewUrl } = await compressImageToBuffer(files[idx]);
+        const totalIndex = baseCount + idx;
+        const defaultLabel =
+          totalIndex === 0 ? 'Front' : totalIndex === 1 ? 'Back' : `Photo ${totalIndex + 1}`;
+        const draftEntry = {
+          id: crypto.randomUUID(),
+          label: defaultLabel,
+          buffer,
+          previewUrl,
+        };
+        setNewVaultDraftPhotos((prev) => [...prev, draftEntry]);
+      }
+    } catch (err) {
+      setVaultError(err.message || 'Could not process one or more photos.');
+    } finally {
+      setCompressingPhotos(false);
+    }
+  };
+
+  const handleSaveVaultItem = async (e) => {
+    e.preventDefault();
+    if (!vaultKey || !newVaultTitle.trim() || savingVaultItem) return;
+    setSavingVaultItem(true);
+    setVaultError('');
+    const uploadedPaths = [];
+    try {
+      const itemId = crypto.randomUUID();
+      const uploadedPhotos = [];
+
+      // Sequential per-file encryption (unique 12-byte random IV per attachment) & upload
+      for (const draft of newVaultDraftPhotos) {
+        const { iv, blob } = await encryptBytesWithKey(vaultKey, draft.buffer);
+        const path = `${session.user.id}/${itemId}/${draft.id}.enc`;
+        const { error: upErr } = await supabase.storage
+          .from('vault-files')
+          .upload(path, blob, { contentType: 'application/octet-stream' });
+        if (upErr) throw upErr;
+        uploadedPaths.push(path);
+        uploadedPhotos.push({
+          path,
+          iv,
+          label: draft.label.trim() || 'Photo',
+        });
+      }
+
+      const encryptedPayload = await encryptJsonWithKey(vaultKey, {
+        number: newVaultNumber.trim(),
+        notes: newVaultNotes.trim(),
+      });
+
+      const insertPayload = {
+        id: itemId,
+        user_id: session.user.id,
+        category: newVaultCategory,
+        title: newVaultTitle.trim(),
+        encrypted_payload: encryptedPayload,
+        photos: uploadedPhotos,
+      };
+      if (activeHouseholdId) insertPayload.household_id = activeHouseholdId;
+
+      let { data, error } = await supabase
+        .from('vault_items')
+        .insert(insertPayload)
+        .select();
+
+      if (error && error.code === '42703') {
+        const { household_id: _omit, ...fallbackInsert } = insertPayload;
+        const retry = await supabase.from('vault_items').insert(fallbackInsert).select();
+        data = retry.data;
+        error = retry.error;
+      }
+
+      if (error) throw error;
+      if (data?.length) setVaultRows((prev) => [data[0], ...prev]);
+
+      revokeDraftList(newVaultDraftPhotos);
+      setNewVaultTitle('');
+      setNewVaultNumber('');
+      setNewVaultNotes('');
+      setNewVaultDraftPhotos([]);
+      setShowAddVaultItem(false);
+    } catch (err) {
+      // Roll back uploaded encrypted files if DB write failed so no orphaned .enc files remain
+      if (uploadedPaths.length > 0) {
+        await supabase.storage.from('vault-files').remove(uploadedPaths).catch(() => {});
+      }
+      setVaultError(err.message || 'Could not encrypt & save item.');
+    } finally {
+      setSavingVaultItem(false);
+    }
+  };
+
+  const openVaultItem = async (item) => {
+    if (!vaultKey) return;
+    const reqId = ++openReqIdRef.current;
+    setActiveVaultItemId(item.id);
+    setConfirmDeleteVaultId(null);
+    setDecryptingVaultItem(true);
+    setVaultError('');
+    setDecryptedVaultView((prev) => {
+      revokePhotoList(prev?.photoUrls);
+      return null;
+    });
+
+    const createdUrls = [];
+    try {
+      const textData = await decryptJsonWithKey(vaultKey, item.encrypted_payload);
+      if (openReqIdRef.current !== reqId) return;
+
+      const photoUrls = [];
+      const photosMeta = Array.isArray(item.photos) ? item.photos : [];
+      let downloadFailedCount = 0;
+
+      for (const p of photosMeta) {
+        if (openReqIdRef.current !== reqId) {
+          revokePhotoList(createdUrls);
+          return;
+        }
+        const { data: fileBlob, error: dlErr } = await supabase.storage
+          .from('vault-files')
+          .download(p.path);
+        if (openReqIdRef.current !== reqId) {
+          revokePhotoList(createdUrls);
+          return;
+        }
+        if (dlErr || !fileBlob) {
+          downloadFailedCount += 1;
+          continue;
+        }
+        const buf = await fileBlob.arrayBuffer();
+        if (openReqIdRef.current !== reqId) {
+          revokePhotoList(createdUrls);
+          return;
+        }
+        const { blob, url } = await decryptBytesToBlobAndUrl(vaultKey, buf, p.iv);
+        if (openReqIdRef.current !== reqId) {
+          URL.revokeObjectURL(url);
+          revokePhotoList(createdUrls);
+          return;
+        }
+        const entry = { label: p.label || 'Photo', url, blob };
+        createdUrls.push(entry);
+        photoUrls.push(entry);
+      }
+
+      if (openReqIdRef.current !== reqId) {
+        revokePhotoList(createdUrls);
+        return;
+      }
+
+      if (downloadFailedCount > 0) {
+        setVaultError(
+          `Network error: ${downloadFailedCount} photo${
+            downloadFailedCount > 1 ? 's' : ''
+          } could not be downloaded.`
+        );
+      }
+
+      setDecryptedVaultView({
+        number: textData?.number || '',
+        notes: textData?.notes || '',
+        photoUrls,
+      });
+    } catch (err) {
+      revokePhotoList(createdUrls);
+      if (openReqIdRef.current === reqId) {
+        setDecryptedVaultView({
+          number: '',
+          notes: err?.message || 'Could not decrypt item.',
+          photoUrls: [],
+        });
+      }
+    } finally {
+      if (openReqIdRef.current === reqId) {
+        setDecryptingVaultItem(false);
+      }
+    }
+  };
+
+  const handleAttachMorePhotosToItem = async (e) => {
+    const files = Array.from(e.target.files || []);
+    e.target.value = '';
+    const targetItem = vaultRecords.find((r) => r.id === activeVaultItemId);
+    if (!files.length || !vaultKey || !targetItem || addingExtraPhoto) return;
+
+    const targetItemId = targetItem.id;
+    setAddingExtraPhoto(true);
+    setVaultError('');
+    const uploadedPaths = [];
+    const newUrls = [];
+
+    try {
+      const existingPhotos = Array.isArray(targetItem.photos) ? [...targetItem.photos] : [];
+
+      for (let idx = 0; idx < files.length; idx++) {
+        const { buffer } = await compressImageToBuffer(files[idx]);
+        const { iv, blob } = await encryptBytesWithKey(vaultKey, buffer);
+        const photoId = crypto.randomUUID();
+        const path = `${session.user.id}/${targetItemId}/${photoId}.enc`;
+        const totalIndex = existingPhotos.length;
+        const label =
+          totalIndex === 0 ? 'Front' : totalIndex === 1 ? 'Back' : `Photo ${totalIndex + 1}`;
+
+        const { error: upErr } = await supabase.storage
+          .from('vault-files')
+          .upload(path, blob, { contentType: 'application/octet-stream' });
+        if (upErr) throw upErr;
+        uploadedPaths.push(path);
+
+        existingPhotos.push({ path, iv, label });
+        const { blob: decBlob, url } = await decryptBytesToBlobAndUrl(vaultKey, buffer, iv);
+        newUrls.push({ label, url, blob: decBlob });
+      }
+
+      const { error: updErr } = await supabase
+        .from('vault_items')
+        .update({ photos: existingPhotos })
+        .eq('id', targetItemId);
+      if (updErr) throw updErr;
+
+      setVaultRows((prev) =>
+        prev.map((r) => (r.id === targetItemId ? { ...r, photos: existingPhotos } : r))
+      );
+      setDecryptedVaultView((prev) =>
+        prev && activeVaultItemId === targetItemId
+          ? { ...prev, photoUrls: [...prev.photoUrls, ...newUrls] }
+          : prev
+      );
+      if (activeVaultItemId !== targetItemId) {
+        revokePhotoList(newUrls);
+      }
+    } catch (err) {
+      revokePhotoList(newUrls);
+      if (uploadedPaths.length > 0) {
+        await supabase.storage.from('vault-files').remove(uploadedPaths).catch(() => {});
+      }
+      setVaultError(err.message || 'Could not attach additional photos.');
+    } finally {
+      setAddingExtraPhoto(false);
+    }
+  };
+
+  const handleDeleteVaultItem = async (item) => {
+    const paths = Array.isArray(item.photos) ? item.photos.map((p) => p.path).filter(Boolean) : [];
+    if (paths.length > 0) {
+      await supabase.storage.from('vault-files').remove(paths).catch(() => {});
+    }
+    const { error } = await supabase.from('vault_items').delete().eq('id', item.id);
+    if (!error) {
+      openReqIdRef.current += 1;
+      setVaultRows((prev) => prev.filter((r) => r.id !== item.id));
+      setDecryptedVaultView((prev) => {
+        revokePhotoList(prev?.photoUrls);
+        return null;
+      });
+      setActiveVaultItemId(null);
+      setConfirmDeleteVaultId(null);
+    } else {
+      setVaultError(error.message || 'Could not delete item.');
+    }
+  };
+
+  const handleCopyVaultNumber = async (text) => {
+    if (!text) return;
+    try {
+      await navigator.clipboard.writeText(text);
+    } catch {
+      // Fallback copy if needed
+    }
+    setCopiedVaultField(true);
+    if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
+    copyTimerRef.current = setTimeout(() => {
+      setCopiedVaultField(false);
+      copyTimerRef.current = null;
+      if (navigator.clipboard?.writeText) {
+        navigator.clipboard.writeText('').catch(() => {});
+      }
+    }, 30000);
+  };
+
+  // Synchronous File construction before navigator.share so iOS Safari transient user activation never expires
+  const handleShareVaultPhotos = async (photosList, itemTitle, fallbackText = '') => {
+    try {
+      if (Array.isArray(photosList) && photosList.length > 0) {
+        const cleanTitle = (itemTitle || 'Document').replace(/[^a-z0-9_-]/gi, '_');
+        const files = photosList
+          .filter((p) => p?.blob)
+          .map((p, idx) => {
+            const cleanLabel = (p.label || `Photo_${idx + 1}`).replace(/[^a-z0-9_-]/gi, '_');
+            return new File([p.blob], `${cleanTitle}_${cleanLabel}.jpg`, {
+              type: 'image/jpeg',
+            });
+          });
+
+        if (files.length > 0 && navigator.canShare && navigator.canShare({ files })) {
+          await navigator.share({
+            files,
+            title: itemTitle || 'Vault Document',
+          });
+          return;
+        }
+
+        // Staggered desktop downloads so browsers don't block multiple rapid clicks
+        files.forEach((file, idx) => {
+          setTimeout(() => {
+            const dlUrl = URL.createObjectURL(file);
+            const a = document.createElement('a');
+            a.href = dlUrl;
+            a.download = file.name;
+            document.body.appendChild(a);
+            a.click();
+            document.body.removeChild(a);
+            setTimeout(() => URL.revokeObjectURL(dlUrl), 5000);
+          }, idx * 350);
+        });
+        return;
+      }
+
+      if (fallbackText && navigator.share) {
+        await navigator.share({
+          title: itemTitle || 'Vault Details',
+          text: fallbackText,
+        });
+      }
+    } catch (err) {
+      if (err?.name !== 'AbortError') {
+        setVaultError(err.message || 'Could not share item.');
+      }
+    }
+  };
+
+  const activeVaultItemObj = vaultRecords.find((r) => r.id === activeVaultItemId);
+  const visibleVaultItems = vaultRecords.filter((r) => r.category === selectedVaultCategory);
+
+  const renderAddVaultForm = () => (
+    <form onSubmit={handleSaveVaultItem} className={`border rounded-3xl p-5 space-y-3 ${cardBg}`}>
+      {vaultError && (
+        <p className="text-xs text-rose-600 bg-rose-50 border border-rose-200 p-2.5 rounded-xl">
+          {vaultError}
+        </p>
+      )}
+
+      <div className="grid grid-cols-2 gap-2">
+        <select
+          value={newVaultCategory}
+          onChange={(e) => setNewVaultCategory(e.target.value)}
+          className={`rounded-xl px-3 py-2 text-xs font-semibold border ${
+            darkMode ? 'bg-zinc-950 border-zinc-800' : 'bg-slate-50 border-slate-200'
+          }`}
+        >
+          {VAULT_CATEGORIES.map((c) => (
+            <option key={c.id} value={c.id}>
+              {c.id}
+            </option>
+          ))}
+        </select>
+
+        <input
+          type="text"
+          required
+          placeholder="Name (e.g. Levi's Card)"
+          value={newVaultTitle}
+          onChange={(e) => setNewVaultTitle(e.target.value)}
+          className={`rounded-xl px-3 py-2 text-xs font-semibold border ${
+            darkMode ? 'bg-zinc-950 border-zinc-800' : 'bg-slate-50 border-slate-200'
+          }`}
+        />
+      </div>
+
+      <input
+        type="text"
+        placeholder="ID / Card / Policy number (optional, one-tap copy)"
+        value={newVaultNumber}
+        onChange={(e) => setNewVaultNumber(e.target.value)}
+        className={`w-full rounded-xl px-3 py-2 text-xs border ${
+          darkMode ? 'bg-zinc-950 border-zinc-800' : 'bg-slate-50 border-slate-200'
+        }`}
+      />
+
+      <textarea
+        rows={2}
+        placeholder="Extra details (e.g. Exp 08/29, CVV, insurer phone)..."
+        value={newVaultNotes}
+        onChange={(e) => setNewVaultNotes(e.target.value)}
+        className={`w-full rounded-xl px-3 py-2 text-xs border ${
+          darkMode ? 'bg-zinc-950 border-zinc-800' : 'bg-slate-50 border-slate-200'
+        }`}
+      />
+
+      <div className="space-y-2">
+        <input
+          ref={vaultPhotoInputRef}
+          type="file"
+          accept="image/*"
+          multiple
+          onChange={handlePickVaultDraftPhotos}
+          className="hidden"
+        />
+        <button
+          type="button"
+          disabled={compressingPhotos}
+          onClick={() => vaultPhotoInputRef.current?.click()}
+          className={`w-full py-2.5 px-3 rounded-2xl border border-dashed flex items-center justify-center gap-2 text-xs font-bold ${
+            darkMode
+              ? 'border-emerald-500/50 bg-emerald-500/10 text-emerald-300'
+              : 'border-emerald-600/50 bg-emerald-50/70 text-emerald-800'
+          }`}
+        >
+          {compressingPhotos ? (
+            <>
+              <Loader2 className="w-4 h-4 animate-spin" />
+              <span>Preparing photos...</span>
+            </>
+          ) : (
+            <>
+              <ImagePlus className="w-4 h-4" />
+              <span>Add Photos (Front, Back, etc.)</span>
+            </>
+          )}
+        </button>
+
+        {newVaultDraftPhotos.length > 0 && (
+          <div className="grid grid-cols-2 gap-2">
+            {newVaultDraftPhotos.map((p, idx) => (
+              <div
+                key={p.id}
+                className={`rounded-2xl border p-2 space-y-1.5 ${
+                  darkMode ? 'bg-zinc-950 border-zinc-800' : 'bg-slate-50 border-slate-200'
+                }`}
+              >
+                <img
+                  src={p.previewUrl}
+                  alt={p.label}
+                  className="w-full h-24 object-cover rounded-xl"
+                />
+                <div className="flex items-center gap-1">
+                  <input
+                    type="text"
+                    value={p.label}
+                    onChange={(e) => {
+                      const val = e.target.value;
+                      setNewVaultDraftPhotos((prev) =>
+                        prev.map((item, i) => (i === idx ? { ...item, label: val } : item))
+                      );
+                    }}
+                    className={`flex-1 min-w-0 rounded-lg px-2 py-1 text-[11px] font-semibold border ${
+                      darkMode ? 'bg-zinc-900 border-zinc-700' : 'bg-white border-slate-200'
+                    }`}
+                  />
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (p.previewUrl && p.previewUrl.startsWith('blob:')) {
+                        URL.revokeObjectURL(p.previewUrl);
+                      }
+                      setNewVaultDraftPhotos((prev) => prev.filter((_, i) => i !== idx));
+                    }}
+                    className="p-1 text-slate-400 hover:text-rose-500"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
+
+      <button
+        type="submit"
+        disabled={savingVaultItem || compressingPhotos}
+        className="w-full bg-emerald-700 hover:bg-emerald-600 text-white font-bold py-2.5 rounded-xl text-sm disabled:opacity-50"
+      >
+        {savingVaultItem ? 'Encrypting & Uploading...' : 'Encrypt & Save'}
+      </button>
+    </form>
+  );
+
+  // ================= LOCKED VAULT VIEW =================
+  if (!vaultKey) {
+    return (
+      <section className={`border rounded-3xl p-6 space-y-4 ${cardBg}`}>
+        <div className="w-12 h-12 rounded-2xl bg-emerald-700 text-white flex items-center justify-center mx-auto">
+          <Lock className="w-6 h-6" />
+        </div>
+
+        {!vaultConfigRow ? (
+          <form onSubmit={handleSetupVaultPasscode} className="space-y-3.5 text-center">
+            <div>
+              <h2 className="font-bold text-base">Create Vault Passcode</h2>
+              <p className={`text-xs mt-1 ${subText}`}>
+                Scrambles your IDs, cards, and photos in your browser before saving. Keep a written
+                backup—it cannot be recovered if lost.
+              </p>
+            </div>
+
+            {vaultError && (
+              <p className="text-xs text-rose-600 bg-rose-50 border border-rose-200 p-2.5 rounded-xl">
+                {vaultError}
+              </p>
+            )}
+
+            <div className="relative">
+              <input
+                type={showVaultPass ? 'text' : 'password'}
+                required
+                placeholder="New passcode or PIN"
+                value={vaultPassInput}
+                onChange={(e) => setVaultPassInput(e.target.value)}
+                className={`w-full rounded-xl px-3.5 py-3 pr-10 text-sm border focus:outline-none focus:border-emerald-500 ${
+                  darkMode ? 'bg-zinc-950 border-zinc-800' : 'bg-slate-50 border-slate-200'
+                }`}
+              />
+              <button
+                type="button"
+                onClick={() => setShowVaultPass((v) => !v)}
+                className="absolute right-3 top-3 text-slate-400"
+              >
+                {showVaultPass ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+              </button>
+            </div>
+
+            <input
+              type={showVaultPass ? 'text' : 'password'}
+              required
+              placeholder="Confirm passcode"
+              value={vaultConfirmInput}
+              onChange={(e) => setVaultConfirmInput(e.target.value)}
+              className={`w-full rounded-xl px-3.5 py-3 text-sm border focus:outline-none focus:border-emerald-500 ${
+                darkMode ? 'bg-zinc-950 border-zinc-800' : 'bg-slate-50 border-slate-200'
+              }`}
+            />
+
+            <button
+              type="submit"
+              disabled={vaultUnlocking}
+              className="w-full bg-emerald-700 hover:bg-emerald-600 text-white font-bold py-3 rounded-xl text-sm shadow-md"
+            >
+              {vaultUnlocking ? 'Encrypting...' : 'Set Passcode & Open'}
+            </button>
+          </form>
+        ) : (
+          <form onSubmit={handleUnlockVault} className="space-y-3.5 text-center">
+            <div>
+              <h2 className="font-bold text-base">Vault Locked</h2>
+              <p className={`text-xs mt-1 ${subText}`}>
+                Enter your Vault passcode to decrypt your files
+              </p>
+            </div>
+
+            {(vaultError || lockoutSecondsLeft > 0) && (
+              <p className="text-xs text-rose-600 bg-rose-50 border border-rose-200 p-2.5 rounded-xl">
+                {lockoutSecondsLeft > 0
+                  ? `Too many wrong attempts. Locked for ${lockoutSecondsLeft}s.`
+                  : vaultError}
+              </p>
+            )}
+
+            <div className="relative">
+              <input
+                type={showVaultPass ? 'text' : 'password'}
+                required
+                disabled={lockoutSecondsLeft > 0}
+                placeholder="Passcode"
+                value={vaultPassInput}
+                onChange={(e) => setVaultPassInput(e.target.value)}
+                className={`w-full rounded-xl px-3.5 py-3 pr-10 text-sm border focus:outline-none focus:border-emerald-500 ${
+                  darkMode ? 'bg-zinc-950 border-zinc-800' : 'bg-slate-50 border-slate-200'
+                }`}
+              />
+              <button
+                type="button"
+                onClick={() => setShowVaultPass((v) => !v)}
+                className="absolute right-3 top-3 text-slate-400"
+              >
+                {showVaultPass ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+              </button>
+            </div>
+
+            <button
+              type="submit"
+              disabled={vaultUnlocking || lockoutSecondsLeft > 0}
+              className="w-full bg-emerald-700 hover:bg-emerald-600 text-white font-bold py-3 rounded-xl text-sm shadow-md disabled:opacity-50"
+            >
+              {lockoutSecondsLeft > 0
+                ? `Locked (${lockoutSecondsLeft}s)`
+                : vaultUnlocking
+                ? 'Decrypting...'
+                : 'Unlock Vault'}
+            </button>
+
+            {!showVaultResetConfirm ? (
+              <button
+                type="button"
+                onClick={() => setShowVaultResetConfirm(true)}
+                className={`text-[11px] font-semibold ${subText} hover:text-rose-500 pt-1`}
+              >
+                Forgot passcode? Reset Vault
+              </button>
+            ) : (
+              <div className="pt-2 border-t border-slate-200 dark:border-zinc-800 space-y-2 text-left">
+                <p className="text-[11px] text-rose-600 font-semibold">
+                  Resetting permanently erases all encrypted Vault items. Type RESET to confirm:
+                </p>
+                <div className="flex gap-2">
+                  <input
+                    type="text"
+                    placeholder="RESET"
+                    value={vaultResetText}
+                    onChange={(e) => setVaultResetText(e.target.value)}
+                    className={`flex-1 rounded-xl px-3 py-1.5 text-xs border ${
+                      darkMode ? 'bg-zinc-950 border-zinc-800' : 'bg-slate-50 border-slate-200'
+                    }`}
+                  />
+                  <button
+                    type="button"
+                    onClick={handleResetVaultCompletely}
+                    className="bg-rose-600 text-white text-xs font-bold px-3 py-1.5 rounded-xl"
+                  >
+                    Wipe
+                  </button>
+                </div>
+              </div>
+            )}
+          </form>
+        )}
+      </section>
+    );
+  }
+
+  // ================= UNLOCKED VAULT: CATEGORY FOLDERS SCREEN =================
+  if (!selectedVaultCategory && !activeVaultItemId) {
+    return (
+      <>
+        <section className={`border rounded-3xl p-5 space-y-3 ${cardBg}`}>
+          <div className="flex items-center justify-between gap-2">
+            <div>
+              <h2 className="font-bold text-base tracking-tight">Household Vault</h2>
+              <p className={`text-[11px] ${subText}`}>End-to-end encrypted • Auto-locks on exit</p>
+            </div>
+
+            <div className="flex items-center gap-1.5">
+              <button
+                type="button"
+                onClick={() => {
+                  setDeviceStatusMsg('');
+                  setShowDevicesModal(true);
+                }}
+                className={`inline-flex items-center gap-1 rounded-xl border px-2.5 py-1.5 text-xs font-semibold ${
+                  darkMode ? 'border-zinc-800 hover:bg-zinc-800' : 'border-slate-200 hover:bg-slate-100'
+                }`}
+                title="Manage approved devices"
+              >
+                <Smartphone className="w-3.5 h-3.5 text-emerald-700" />
+                <span>{registeredDevices.length}/3</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => {
+                  setVaultError('');
+                  setShowAddVaultItem((v) => !v);
+                }}
+                className="bg-emerald-700 hover:bg-emerald-600 text-white text-xs font-semibold px-3 py-1.5 rounded-xl"
+              >
+                {showAddVaultItem ? 'Close' : '+ Add'}
+              </button>
+
+              <button
+                type="button"
+                onClick={handleLockNow}
+                className={`p-1.5 rounded-xl border ${
+                  darkMode ? 'border-zinc-800 hover:bg-zinc-800' : 'border-slate-200 hover:bg-slate-100'
+                }`}
+                title="Lock Vault now"
+              >
+                <Lock className="w-4 h-4 text-emerald-700" />
+              </button>
+            </div>
+          </div>
+        </section>
+
+        {showAddVaultItem && renderAddVaultForm()}
+
+        <div className="space-y-2.5">
+          {VAULT_CATEGORIES.map((cat) => {
+            const count = vaultRecords.filter((r) => r.category === cat.id).length;
+            return (
+              <button
+                key={cat.id}
+                type="button"
+                onClick={() => {
+                  setSelectedVaultCategory(cat.id);
+                  setShowAddVaultItem(false);
+                  setVaultError('');
+                }}
+                className={`w-full border rounded-3xl p-4 flex items-center justify-between text-left transition active:scale-[0.99] ${cardBg} hover:border-emerald-500/60`}
+              >
+                <div>
+                  <h3 className="font-bold text-sm">{cat.id}</h3>
+                  <p className={`text-[11px] mt-0.5 ${subText}`}>
+                    {count} {count === 1 ? 'item' : 'items'} • {cat.desc}
+                  </p>
+                </div>
+                <ChevronRight className={`w-4 h-4 shrink-0 ${subText}`} />
+              </button>
+            );
+          })}
+        </div>
+      </>
+    );
+  }
+
+  // ================= UNLOCKED VAULT: CATEGORY ITEMS LIST =================
+  if (selectedVaultCategory && !activeVaultItemId) {
+    return (
+      <>
+        <section className={`border rounded-3xl p-5 flex items-center justify-between gap-2 ${cardBg}`}>
+          <div className="flex items-center gap-2 min-w-0">
+            <button
+              type="button"
+              onClick={() => {
+                setSelectedVaultCategory(null);
+                setShowAddVaultItem(false);
+                setVaultError('');
+              }}
+              className={`inline-flex items-center gap-1 rounded-xl border px-2.5 py-1.5 text-xs font-semibold shrink-0 ${
+                darkMode ? 'border-zinc-800 hover:bg-zinc-800' : 'border-slate-200 hover:bg-slate-100'
+              }`}
+            >
+              <ChevronLeft className="w-4 h-4" />
+              Back
+            </button>
+            <div className="truncate">
+              <h2 className="font-bold text-base truncate">{selectedVaultCategory}</h2>
+              <p className={`text-[11px] ${subText}`}>
+                {visibleVaultItems.length} {visibleVaultItems.length === 1 ? 'item' : 'items'}
+              </p>
+            </div>
+          </div>
+
+          <div className="flex items-center gap-1.5 shrink-0">
+            <button
+              type="button"
+              onClick={() => {
+                setVaultError('');
+                setNewVaultCategory(selectedVaultCategory);
+                setShowAddVaultItem((v) => !v);
+              }}
+              className="bg-emerald-700 hover:bg-emerald-600 text-white text-xs font-semibold px-3 py-1.5 rounded-xl"
+            >
+              {showAddVaultItem ? 'Close' : '+ Add'}
+            </button>
+
+            <button
+              type="button"
+              onClick={handleLockNow}
+              className={`p-2 rounded-xl border ${
+                darkMode ? 'border-zinc-800 hover:bg-zinc-800' : 'border-slate-200 hover:bg-slate-100'
+              }`}
+              title="Lock Vault"
+            >
+              <Lock className="w-4 h-4 text-emerald-700" />
+            </button>
+          </div>
+        </section>
+
+        {showAddVaultItem && renderAddVaultForm()}
+
+        {visibleVaultItems.length === 0 ? (
+          <div className={`border rounded-3xl p-6 text-center text-xs ${cardBg} ${subText}`}>
+            No items in {selectedVaultCategory} yet. Tap + Add above.
+          </div>
+        ) : (
+          <div className="space-y-2.5">
+            {visibleVaultItems.map((item) => {
+              const photoCount = Array.isArray(item.photos) ? item.photos.length : 0;
+              return (
+                <button
+                  key={item.id}
+                  type="button"
+                  onClick={() => openVaultItem(item)}
+                  className={`w-full border rounded-3xl p-4 flex items-center justify-between text-left transition active:scale-[0.99] ${cardBg} hover:border-emerald-500/60`}
+                >
+                  <div className="min-w-0 pr-2">
+                    <h3 className="font-bold text-sm truncate">{item.title}</h3>
+                    <p className={`text-[11px] mt-0.5 ${subText}`}>
+                      {photoCount} {photoCount === 1 ? 'photo' : 'photos'} • Encrypted
+                    </p>
+                  </div>
+                  <ChevronRight className={`w-4 h-4 shrink-0 ${subText}`} />
+                </button>
+              );
+            })}
+          </div>
+        )}
+      </>
+    );
+  }
+
+  // ================= UNLOCKED VAULT: SINGLE ITEM VIEW =================
+  if (activeVaultItemObj) {
+    return (
+      <section className={`border rounded-3xl p-5 space-y-4 ${cardBg}`}>
+        <div className="flex items-center justify-between gap-2">
+          <button
+            type="button"
+            onClick={() => {
+              openReqIdRef.current += 1;
+              setDecryptedVaultView((prev) => {
+                revokePhotoList(prev?.photoUrls);
+                return null;
+              });
+              setActiveVaultItemId(null);
+              setConfirmDeleteVaultId(null);
+              setVaultError('');
+            }}
+            className={`inline-flex items-center gap-1 rounded-xl border px-3 py-1.5 text-xs font-semibold shrink-0 ${
+              darkMode ? 'border-zinc-800 hover:bg-zinc-800' : 'border-slate-200 hover:bg-slate-100'
+            }`}
+          >
+            <ChevronLeft className="w-4 h-4" />
+            Back
+          </button>
+
+          <div className="flex items-center gap-1.5">
+            {decryptedVaultView && (
+              <button
+                type="button"
+                onClick={() =>
+                  handleShareVaultPhotos(
+                    decryptedVaultView.photoUrls,
+                    activeVaultItemObj.title,
+                    [decryptedVaultView.number, decryptedVaultView.notes].filter(Boolean).join('\n')
+                  )
+                }
+                className="inline-flex items-center gap-1 rounded-xl bg-emerald-700 hover:bg-emerald-600 text-white px-2.5 py-1.5 text-xs font-semibold"
+              >
+                <Share2 className="w-3.5 h-3.5" />
+                <span>Share</span>
+              </button>
+            )}
+
+            <input
+              ref={vaultExtraPhotoInputRef}
+              type="file"
+              accept="image/*"
+              multiple
+              onChange={handleAttachMorePhotosToItem}
+              className="hidden"
+            />
+            <button
+              type="button"
+              disabled={addingExtraPhoto}
+              onClick={() => vaultExtraPhotoInputRef.current?.click()}
+              className={`inline-flex items-center gap-1 rounded-xl border px-2.5 py-1.5 text-xs font-semibold ${
+                darkMode ? 'border-zinc-800 hover:bg-zinc-800' : 'border-slate-200 hover:bg-slate-100'
+              }`}
+            >
+              <ImagePlus className="w-3.5 h-3.5 text-emerald-700" />
+              <span>{addingExtraPhoto ? 'Adding...' : '+ Photo'}</span>
+            </button>
+
+            {confirmDeleteVaultId === activeVaultItemObj.id ? (
+              <button
+                type="button"
+                onClick={() => handleDeleteVaultItem(activeVaultItemObj)}
+                className="rounded-xl bg-rose-600 text-white px-2.5 py-1.5 text-xs font-semibold"
+              >
+                Confirm Delete
+              </button>
+            ) : (
+              <button
+                type="button"
+                onClick={() => setConfirmDeleteVaultId(activeVaultItemObj.id)}
+                className={`p-1.5 rounded-xl border text-slate-400 hover:text-rose-500 ${
+                  darkMode ? 'border-zinc-800' : 'border-slate-200'
+                }`}
+                title="Delete item"
+              >
+                <Trash2 className="w-4 h-4" />
+              </button>
+            )}
+
+            <button
+              type="button"
+              onClick={handleLockNow}
+              className={`p-1.5 rounded-xl border ${
+                darkMode ? 'border-zinc-800 hover:bg-zinc-800' : 'border-slate-200 hover:bg-slate-100'
+              }`}
+              title="Lock Vault"
+            >
+              <Lock className="w-4 h-4 text-emerald-700" />
+            </button>
+          </div>
+        </div>
+
+        {vaultError && (
+          <p className="text-xs text-rose-600 bg-rose-50 border border-rose-200 p-2.5 rounded-xl">
+            {vaultError}
+          </p>
+        )}
+
+        <div>
+          <span className="inline-block text-[10px] font-bold uppercase tracking-wider px-2.5 py-0.5 rounded-full bg-emerald-500/10 text-emerald-700 mb-1">
+            {activeVaultItemObj.category}
+          </span>
+          <h2 className="font-bold text-lg">{activeVaultItemObj.title}</h2>
+        </div>
+
+        {decryptingVaultItem ? (
+          <div className={`py-8 flex items-center justify-center gap-2 text-xs ${subText}`}>
+            <Loader2 className="w-4 h-4 animate-spin" />
+            <span>Decrypting...</span>
+          </div>
+        ) : (
+          decryptedVaultView && (
+            <div className="space-y-4">
+              {decryptedVaultView.number && (
+                <div
+                  className={`rounded-2xl border p-3.5 flex items-center justify-between gap-2 ${
+                    darkMode ? 'bg-zinc-950 border-zinc-800' : 'bg-slate-50 border-slate-200/80'
+                  }`}
+                >
+                  <div className="min-w-0">
+                    <p className={`text-[10px] font-semibold uppercase ${subText}`}>Number</p>
+                    <p className="font-mono font-bold text-sm truncate">
+                      {decryptedVaultView.number}
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => handleCopyVaultNumber(decryptedVaultView.number)}
+                    className="inline-flex items-center gap-1 rounded-xl bg-emerald-700 text-white px-3 py-1.5 text-xs font-semibold shrink-0"
+                  >
+                    {copiedVaultField ? (
+                      <>
+                        <Check className="w-3.5 h-3.5" /> Copied
+                      </>
+                    ) : (
+                      <>
+                        <Copy className="w-3.5 h-3.5" /> Copy
+                      </>
+                    )}
+                  </button>
+                </div>
+              )}
+
+              {decryptedVaultView.notes && (
+                <div
+                  className={`rounded-2xl border p-3.5 text-xs whitespace-pre-line leading-relaxed ${
+                    darkMode ? 'bg-zinc-950 border-zinc-800' : 'bg-slate-50 border-slate-200/80'
+                  }`}
+                >
+                  {decryptedVaultView.notes}
+                </div>
+              )}
+
+              {decryptedVaultView.photoUrls.length > 0 && (
+                <div className="space-y-3">
+                  {decryptedVaultView.photoUrls.map((p, i) => (
+                    <div key={i} className="space-y-1.5">
+                      <div className="flex items-center justify-between">
+                        <p className={`text-[11px] font-semibold ${subText}`}>{p.label}</p>
+                        <button
+                          type="button"
+                          onClick={() => handleShareVaultPhotos([p], activeVaultItemObj.title)}
+                          className={`inline-flex items-center gap-1 rounded-lg border px-2 py-1 text-[11px] font-semibold ${
+                            darkMode
+                              ? 'border-zinc-800 hover:bg-zinc-800 text-zinc-200'
+                              : 'border-slate-200 hover:bg-slate-100 text-slate-700'
+                          }`}
+                        >
+                          <Share2 className="w-3 h-3 text-emerald-700" />
+                          <span>Send Picture</span>
+                        </button>
+                      </div>
+                      <img
+                        src={p.url}
+                        alt={p.label}
+                        className="w-full rounded-2xl border border-slate-200/80 dark:border-zinc-800 object-contain"
+                      />
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          )
+        )}
+      </section>
+    );
+  }
+
+  return null;
+}
