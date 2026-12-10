@@ -313,21 +313,36 @@ Return ONLY valid JSON matching this schema:
 
     const aiResult = await callGemini(apiKey, parts, chatSystemPrompt);
     let mutated = false;
+    let actionError = '';
+    const insertRow = async (table: string, basePayload: Record<string, unknown>) => {
+      const withHh = householdId ? { ...basePayload, household_id: householdId } : basePayload;
+      const res = await supabase.from(table).insert(withHh);
+      if (res.error && res.error.code === '42703' && householdId) {
+        return await supabase.from(table).insert(basePayload);
+      }
+      return res;
+    };
 
     if (aiResult?.action === 'add_transaction' && Number(aiResult?.transaction?.amount) > 0) {
       const tx = aiResult.transaction;
-      const insertPayload: Record<string, unknown> = {
+      const validCatId =
+        tx.type === 'income'
+          ? null
+          : categories.some((c: any) => c.id === tx.category_id)
+          ? tx.category_id
+          : null;
+      const rawDate = String(tx.spent_at || '').slice(0, 10);
+      const validSpentAt = /^\d{4}-\d{2}-\d{2}$/.test(rawDate) ? rawDate : todayStr;
+      const { error: insertErr } = await insertRow('transactions', {
         user_id: user.id,
         type: tx.type === 'income' ? 'income' : 'expense',
         amount: Number(tx.amount),
         note: String(tx.note || 'Expense').trim(),
-        category_id: tx.type === 'income' ? null : tx.category_id || null,
-        spent_at: tx.spent_at || todayStr,
-      };
-      if (householdId) insertPayload.household_id = householdId;
-
-      const { error: insertErr } = await supabase.from('transactions').insert(insertPayload);
+        category_id: validCatId,
+        spent_at: validSpentAt,
+      });
       if (!insertErr) mutated = true;
+      else actionError = insertErr.message;
     }
 
     if (
@@ -371,6 +386,7 @@ Return ONLY valid JSON matching this schema:
           }));
           const { error: shopErr } = await supabase.from('shopping_items').insert(rows);
           if (!shopErr) mutated = true;
+          else actionError = shopErr.message;
         }
       }
     }
@@ -412,20 +428,21 @@ Return ONLY valid JSON matching this schema:
         recErr = retry.error;
       }
       if (!recErr) mutated = true;
+      else actionError = recErr.message;
     }
 
     if (aiResult?.action === 'add_maaser_donation' && Number(aiResult?.donation?.amount) > 0) {
       const don = aiResult.donation;
-      const donPayload: Record<string, unknown> = {
+      const rawDonDate = String(don.donated_at || '').slice(0, 10);
+      const validDonDate = /^\d{4}-\d{2}-\d{2}$/.test(rawDonDate) ? rawDonDate : todayStr;
+      const { error: donErr } = await insertRow('maaser_donations', {
         user_id: user.id,
         recipient: String(don.recipient || 'Charity').trim(),
         amount: Number(don.amount),
-        donated_at: don.donated_at || todayStr,
-      };
-      if (householdId) donPayload.household_id = householdId;
-
-      const { error: donErr } = await supabase.from('maaser_donations').insert(donPayload);
+        donated_at: validDonDate,
+      });
       if (!donErr) mutated = true;
+      else actionError = donErr.message;
     }
 
     if (
@@ -435,20 +452,18 @@ Return ONLY valid JSON matching this schema:
     ) {
       const b = aiResult.bill;
       const clampedDay = Math.max(1, Math.min(31, parseInt(String(b.due_day || 10), 10) || 10));
-      const billPayload: Record<string, unknown> = {
+      const { error: billErr } = await insertRow('recurring_bills', {
         title: String(b.title).trim(),
         amount: Number(b.amount),
         due_day: clampedDay,
-      };
-      if (householdId) billPayload.household_id = householdId;
-
-      const { error: billErr } = await supabase.from('recurring_bills').insert(billPayload);
+      });
       if (!billErr) mutated = true;
+      else actionError = billErr.message;
     }
 
     return new Response(
       JSON.stringify({
-        reply: aiResult?.reply || 'Done!',
+        reply: actionError ? `Could not save to database: ${actionError}` : aiResult?.reply || 'Done!',
         mutated,
       }),
       { headers: { ...corsHeaders, 'Content-Type': 'application/json' } }
