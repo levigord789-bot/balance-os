@@ -163,7 +163,7 @@ export default function VaultSection({
   );
 
   const vaultRecords = useMemo(
-    () => vaultRows.filter((r) => r.category !== '__CONFIG__' && r.category !== '__DEVICES__'),
+    () => vaultRows.filter((r) => r.category && !r.category.startsWith('__')),
     [vaultRows]
   );
 
@@ -183,6 +183,7 @@ export default function VaultSection({
     setActiveVaultItemId(null);
     setShowAddVaultItem(false);
     setConfirmDeleteVaultId(null);
+    setCopiedVaultField(false);
     lockVaultImmediately();
   };
 
@@ -224,7 +225,7 @@ export default function VaultSection({
         error = retry.error;
       }
       if (error) throw error;
-      if (data?.length) setVaultRows((prev) => [...prev, ...data]);
+      if (data?.length) setVaultRows((prev) => (prev.some((r) => r.id === data[0].id) ? prev : [...prev, ...data]));
       setVaultKey(key);
       setVaultPassInput('');
       setVaultConfirmInput('');
@@ -280,7 +281,7 @@ export default function VaultSection({
   const handleResetVaultCompletely = async () => {
     if (vaultResetText.trim().toUpperCase() !== 'RESET' || !session?.user) return;
     try {
-      const rowsToClear = vaultRows.filter((r) => r.category !== '__DEVICES__');
+      const rowsToClear = vaultRows.filter((r) => r.category !== '__DEVICES__' && r.category !== '__MAASER_MANUAL__');
       const allPaths = rowsToClear.flatMap((r) =>
         Array.isArray(r.photos) ? r.photos.map((p) => p.path).filter(Boolean) : []
       );
@@ -291,8 +292,8 @@ export default function VaultSection({
         .from('vault_items')
         .delete()
         .eq('user_id', session.user.id)
-        .neq('category', '__DEVICES__');
-      setVaultRows((prev) => prev.filter((r) => r.category === '__DEVICES__'));
+        .neq('category', '__DEVICES__').neq('category', '__MAASER_MANUAL__');
+      setVaultRows((prev) => prev.filter((r) => r.category === '__DEVICES__' || r.category === '__MAASER_MANUAL__'));
       setShowVaultResetConfirm(false);
       setVaultResetText('');
       setVaultError('');
@@ -385,7 +386,7 @@ export default function VaultSection({
       }
 
       if (error) throw error;
-      if (data?.length) setVaultRows((prev) => [data[0], ...prev]);
+      if (data?.length) setVaultRows((prev) => (prev.some((r) => r.id === data[0].id) ? prev : [data[0], ...prev]));
 
       revokeDraftList(newVaultDraftPhotos);
       setNewVaultTitle('');
@@ -409,6 +410,7 @@ export default function VaultSection({
     const reqId = ++openReqIdRef.current;
     setActiveVaultItemId(item.id);
     setConfirmDeleteVaultId(null);
+    setCopiedVaultField(false);
     setDecryptingVaultItem(true);
     setVaultError('');
     setDecryptedVaultView((prev) => {
@@ -478,11 +480,7 @@ export default function VaultSection({
     } catch (err) {
       revokePhotoList(createdUrls);
       if (openReqIdRef.current === reqId) {
-        setDecryptedVaultView({
-          number: '',
-          notes: err?.message || 'Could not decrypt item.',
-          photoUrls: [],
-        });
+        setVaultError(err?.message || 'Could not decrypt item.');
       }
     } finally {
       if (openReqIdRef.current === reqId) {
@@ -556,11 +554,11 @@ export default function VaultSection({
 
   const handleDeleteVaultItem = async (item) => {
     const paths = Array.isArray(item.photos) ? item.photos.map((p) => p.path).filter(Boolean) : [];
-    if (paths.length > 0) {
-      await supabase.storage.from('vault-files').remove(paths).catch(() => {});
-    }
     const { error } = await supabase.from('vault_items').delete().eq('id', item.id);
     if (!error) {
+      if (paths.length > 0) {
+        await supabase.storage.from('vault-files').remove(paths).catch(() => {});
+      }
       openReqIdRef.current += 1;
       setVaultRows((prev) => prev.filter((r) => r.id !== item.id));
       setDecryptedVaultView((prev) => {
@@ -630,11 +628,12 @@ export default function VaultSection({
         return;
       }
 
-      if (fallbackText && navigator.share) {
-        await navigator.share({
-          title: itemTitle || 'Vault Details',
-          text: fallbackText,
-        });
+      if (fallbackText) {
+        if (navigator.share) {
+          await navigator.share({ title: itemTitle || 'Vault Details', text: fallbackText });
+        } else {
+          await handleCopyVaultNumber(fallbackText);
+        }
       }
     } catch (err) {
       if (err?.name !== 'AbortError') {
