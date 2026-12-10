@@ -20,6 +20,7 @@ export const formatILS = (num) =>
   `₪${sanitizeAmount(num).toLocaleString('en-IL', { maximumFractionDigits: 0 })}`;
 
 export const toLocalDateStr = (d = new Date()) => {
+  if (typeof d === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(d.trim())) return d.trim();
   const dateObj = d instanceof Date ? d : new Date(d);
   if (Number.isNaN(dateObj.getTime())) return '';
   const y = dateObj.getFullYear();
@@ -52,6 +53,7 @@ export const getClampedBillDueDay = (dueDay, year = new Date().getFullYear(), mo
 
 export const getNextMonthKeyClamped = (monthKey, dueDay = 1) => {
   const [y, m] = String(monthKey || currentMonthKey()).slice(0, 7).split('-').map(Number);
+  if (!y || !m) return currentMonthKey();
   const nextMonthIndex = m; // m is 1-based, so as 0-based index this is next month
   const clampedDay = getClampedBillDueDay(dueDay, y, nextMonthIndex);
   const nextDate = new Date(y, nextMonthIndex, clampedDay);
@@ -181,9 +183,9 @@ export const compressImageToBase64 = (file) =>
         reject(err);
       }
     };
-    img.onerror = (err) => {
+    img.onerror = () => {
       URL.revokeObjectURL(objectUrl);
-      reject(err);
+      reject(new Error('Could not read image file. Please choose a valid photo.'));
     };
     img.src = objectUrl;
   });
@@ -209,9 +211,13 @@ export const compressImageToBuffer = (file) =>
             if (!blob || blob.size === 0) {
               return reject(new Error('Image compression failed on this device'));
             }
-            const buffer = await blob.arrayBuffer();
-            const previewUrl = URL.createObjectURL(blob);
-            resolve({ buffer, previewUrl });
+            try {
+              const buffer = await blob.arrayBuffer();
+              const previewUrl = URL.createObjectURL(blob);
+              resolve({ buffer, previewUrl });
+            } catch (readErr) {
+              reject(readErr);
+            }
           },
           'image/jpeg',
           0.84
@@ -221,9 +227,9 @@ export const compressImageToBuffer = (file) =>
         reject(err);
       }
     };
-    img.onerror = (err) => {
+    img.onerror = () => {
       URL.revokeObjectURL(objectUrl);
-      reject(err);
+      reject(new Error('Could not read image file. Please choose a valid photo.'));
     };
     img.src = objectUrl;
   });
@@ -245,6 +251,9 @@ export const parseExtractedRecipeJson = (data) => {
   if (!data) return null;
   if (typeof data.recipe === 'object' && data.recipe !== null) {
     return data.recipe;
+  }
+  if (typeof data === 'object' && (data.title || data.ingredients || data.steps)) {
+    return data;
   }
   const candidates = [data.recipe, data.reply].filter((v) => typeof v === 'string');
   for (const raw of candidates) {
