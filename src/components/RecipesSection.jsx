@@ -107,14 +107,17 @@ export default function RecipesSection({
             'Extract this recipe clearly. Return JSON with keys: title, category ("Baking" or "Cooking"), ingredients (array of strings), steps (array of strings).',
         },
       });
-      if (error) {
-        throw new Error(error.message || 'Could not extract recipe from photo.');
+      if (error || data?.error) {
+        throw new Error(data?.error || error?.message || 'Could not extract recipe from photo.');
       }
 
-const rec = data?.title || data?.ingredients ? data : parseExtractedRecipeJson(data);      if (rec) {
+      const rec = data?.title || data?.ingredients ? data : parseExtractedRecipeJson(data);
+      if (rec) {
         if (rec.title) setRecipeTitle(String(rec.title).trim());
-        if (rec.category === 'Baking' || rec.category === 'Cooking') {
-          setRecipeCategory(rec.category);
+        if (rec.category) {
+          setRecipeCategory(
+            String(rec.category).toLowerCase().includes('cook') ? 'Cooking' : 'Baking'
+          );
         }
         const ingList = normalizeRecipeList(rec.ingredients);
         if (ingList.length > 0) {
@@ -234,7 +237,7 @@ const rec = data?.title || data?.ingredients ? data : parseExtractedRecipeJson(d
     setEditingRecipeId(recipe.id);
     setRecipeEntryType('manual');
     setRecipeTitle(recipe.title || '');
-    setRecipeCategory(recipe.category || 'Baking');
+    setRecipeCategory(recipe.category === 'Cooking' ? 'Cooking' : 'Baking');
     setRecipeIngredients(normalizeRecipeList(recipe.ingredients).join('\n'));
     setRecipeSteps(normalizeRecipeList(recipe.steps).join('\n'));
     clearRecipePhoto();
@@ -543,7 +546,9 @@ const rec = data?.title || data?.ingredients ? data : parseExtractedRecipeJson(d
           </div>
 
           <div className="max-h-56 overflow-y-auto no-scrollbar space-y-1.5">
-            {modalIngredients.map((ing, idx) => {
+            {modalIngredients.length === 0 ? (
+              <p className={`text-xs text-center py-4 ${subText}`}>No ingredients listed in this recipe.</p>
+            ) : modalIngredients.map((ing, idx) => {
               const checked = selectedIngIndices.includes(idx);
               return (
                 <button
@@ -571,7 +576,7 @@ const rec = data?.title || data?.ingredients ? data : parseExtractedRecipeJson(d
 
           <button
             type="button"
-            disabled={sendingIngredients}
+            disabled={sendingIngredients || selectedIngIndices.length === 0 || !targetListIdForRecipe}
             onClick={handleSendSelectedIngredients}
             className="w-full bg-emerald-700 hover:bg-emerald-600 text-white font-bold py-2.5 rounded-xl text-sm disabled:opacity-50"
           >
