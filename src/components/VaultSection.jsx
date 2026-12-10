@@ -288,11 +288,11 @@ export default function VaultSection({
       if (allPaths.length > 0) {
         await supabase.storage.from('vault-files').remove(allPaths);
       }
-      await supabase
-        .from('vault_items')
-        .delete()
-        .eq('user_id', session.user.id)
-        .neq('category', '__DEVICES__').neq('category', '__MAASER_MANUAL__');
+      const idsToDelete = rowsToClear.map((r) => r.id).filter(Boolean);
+      if (idsToDelete.length > 0) {
+        const { error: delErr } = await supabase.from('vault_items').delete().in('id', idsToDelete);
+        if (delErr) throw delErr;
+      }
       setVaultRows((prev) => prev.filter((r) => r.category === '__DEVICES__' || r.category === '__MAASER_MANUAL__'));
       setShowVaultResetConfirm(false);
       setVaultResetText('');

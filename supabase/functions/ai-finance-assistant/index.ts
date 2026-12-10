@@ -366,15 +366,20 @@ Return ONLY valid JSON matching this schema:
             );
 
         if (!targetList) {
-          const { data: createdList } = await supabase
+          const newListBase: Record<string, unknown> = {
+            user_id: user.id,
+            name: isQuickReq ? 'Quick List' : requestedName,
+            is_quick: isQuickReq,
+          };
+          let listRes = await supabase
             .from('shopping_lists')
-            .insert({
-              user_id: user.id,
-              name: isQuickReq ? 'Quick List' : requestedName,
-              is_quick: isQuickReq,
-            })
+            .insert(householdId ? { ...newListBase, household_id: householdId } : newListBase)
             .select()
             .single();
+          if (listRes.error && listRes.error.code === '42703' && householdId) {
+            listRes = await supabase.from('shopping_lists').insert(newListBase).select().single();
+          }
+          const createdList = listRes.data;
           targetList = createdList;
         }
 
