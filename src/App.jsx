@@ -7,7 +7,7 @@ import {
   Tag, Pencil, Mic, Square, Calendar, Search,
   Camera, Loader2, Menu, Heart, Check, Download, ChefHat, RotateCcw,
   ChevronDown, ChevronUp, ChevronRight, ChevronLeft, Lock, ShieldCheck,
-  KeyRound, AlertCircle
+  KeyRound, Smartphone, AlertCircle
 } from 'lucide-react';
 import {
   DEFAULT_LOGIN_EMAIL,
@@ -47,16 +47,6 @@ const upsertById = (list, item, prepend = true) => {
   return prepend ? [item, ...list] : [...list, item];
 };
 
-const getMonogram = (text) => {
-  const words = String(text || '')
-    .trim()
-    .split(/\s+/)
-    .filter(Boolean);
-  if (!words.length) return '₪';
-  if (words.length === 1) return words[0].slice(0, 2).toUpperCase();
-  return `${words[0][0]}${words[1][0]}`.toUpperCase();
-};
-
 const INITIAL_CHAT_MESSAGES = [
   {
     role: 'assistant',
@@ -85,13 +75,10 @@ export default function App() {
   // Top-level Hub Switcher ('balance' | 'maaser' | 'shopping' | 'recipes' | 'vault')
   const [activePage, setActivePage] = useState('balance');
   const [showNavMenu, setShowNavMenu] = useState(false);
-  const [showProfileMenu, setShowProfileMenu] = useState(false);
 
   // BalanceOS UI & Data State
   const [darkMode, setDarkMode] = useState(false);
   const [activeTab, setActiveTab] = useState('home');
-  const [homeFilter, setHomeFilter] = useState('all'); // 'all' | 'essential' | 'flexible' | 'bills'
-  const [homeSearch, setHomeSearch] = useState('');
   const [members, setMembers] = useState([]);
   const [categories, setCategories] = useState([]);
   const [transactions, setTransactions] = useState([]);
@@ -244,19 +231,16 @@ export default function App() {
     setSyncError('');
     setActivePage('balance');
     setActiveTab('home');
-    setHomeFilter('all');
-    setHomeSearch('');
     setSelectedRecipeCategory(null);
     setExpandedRecipeId(null);
     setListDetailOpen(false);
     setShowFloatingAi(false);
-    setShowProfileMenu(false);
     setMessages(INITIAL_CHAT_MESSAGES);
     checkedGateUserIdRef.current = null;
     initialFetchDoneForUserRef.current = null;
   }, [lockVaultImmediately]);
 
-  // Smart Supabase Insert Helper
+  // Smart Supabase Insert Helper: includes household_id when available, falls back cleanly on 42703
   const insertWithHouseholdFallback = useCallback(async (table, payload, householdId) => {
     const useHousehold =
       Boolean(householdId) && !tablesWithoutHouseholdIdRef.current.has(table);
@@ -296,7 +280,7 @@ export default function App() {
     };
   }, [vaultKey, lockVaultImmediately]);
 
-  // Stop speech recognition if widget closes or component unmounts
+  // Stop speech recognition if widget closes, page switches, or component unmounts
   useEffect(() => {
     if (!showFloatingAi && isListening) {
       recognitionRef.current?.abort();
@@ -310,7 +294,7 @@ export default function App() {
     };
   }, []);
 
-  const checkDeviceGate = useCallback(async (userId) => {
+const checkDeviceGate = useCallback(async (userId) => {
     if (!userId) {
       setDeviceGateChecked(true);
       return;
@@ -356,7 +340,7 @@ export default function App() {
     }
   }, []);
 
-  // Startup Auth Effect
+  // Startup Auth Effect (Deduplicated so getSession + onAuthStateChange never double-trigger)
   useEffect(() => {
     let active = true;
 
@@ -410,7 +394,7 @@ export default function App() {
     };
   }, [checkDeviceGate, resetAllAppState]);
 
-  // PWA Foreground Resume
+  // PWA Foreground Resume: refresh JWT, reconnect Realtime socket, sync silently, check SW update
   useEffect(() => {
     let lastResumeAt = Date.now();
     const handleResume = async () => {
@@ -452,6 +436,7 @@ export default function App() {
 
     ensuringQuickListRef.current = true;
     try {
+      // Re-check database before inserting to prevent race duplicates across tabs/devices
       const { data: freshCheck } = await supabase
         .from('shopping_lists')
         .select('*')
@@ -504,6 +489,7 @@ export default function App() {
           supabase.from('vault_items').select('*').order('created_at', { ascending: false }),
         ]);
 
+        // Re-check device gate from vault_items before committing any sensitive state
         if (!vRes.error && vRes.data) {
           const devRow = vRes.data.find((r) => r.category === '__DEVICES__');
           setDeviceRegistryRow(devRow || null);
@@ -517,6 +503,7 @@ export default function App() {
           }
           setVaultRows(vRes.data);
 
+          // Sync Manual Ma'aser entries from Supabase (and migrate any legacy localStorage items once)
           const manualRow = vRes.data.find((r) => r.category === '__MAASER_MANUAL__');
           setManualMaaserRow(manualRow || null);
           const cloudManual = Array.isArray(manualRow?.encrypted_payload?.entries)
@@ -590,7 +577,7 @@ export default function App() {
         if (!slRes.error && slRes.data) {
           const listsWithQuick = await ensureQuickList(userId, slRes.data);
           setShoppingLists(listsWithQuick);
-
+         
           const firstCustom = listsWithQuick.find((l) => !l.is_quick);
           if (firstCustom) {
             setSelectedListId((prev) =>
@@ -611,7 +598,7 @@ export default function App() {
     [session?.user?.id, ensureQuickList]
   );
 
-  // Initial Data Fetch
+  // Initial Data Fetch (runs strictly AFTER deviceGateChecked === true && !passkeyRequired)
   useEffect(() => {
     const userId = session?.user?.id;
     if (!userId || !deviceGateChecked || passkeyRequired) return;
@@ -620,7 +607,7 @@ export default function App() {
     fetchAllData({ silent: false });
   }, [session?.user?.id, deviceGateChecked, passkeyRequired, fetchAllData]);
 
-  // Incremental Realtime Subscription
+  // Incremental Realtime Subscription (keyed on user.id, never the full session object)
   useEffect(() => {
     const userId = session?.user?.id;
     if (!userId || !deviceGateChecked || passkeyRequired) return;
@@ -704,7 +691,7 @@ export default function App() {
     [myMember, categories, transactions]
   );
 
-  // Maasrot Calculations
+  // Maasrot Calculations (Safe numeric coercion & validated positive income filter)
   const maaserStats = useMemo(() => {
     const validIncomes = transactions.filter(
       (t) => t.type === 'income' && sanitizeAmount(t.amount) > 0
@@ -768,7 +755,7 @@ export default function App() {
     setTimeout(() => URL.revokeObjectURL(url), 5000);
   };
 
-  // Synced Manual Ma'aser Entries
+  // Synced Manual Ma'aser Entries across all devices via Supabase
   const persistManualMaaserToCloud = async (nextEntries) => {
     if (!session?.user?.id) return;
     if (manualMaaserRow?.id) {
@@ -987,7 +974,7 @@ export default function App() {
         name: newCatName.trim(),
         monthly_budget: sanitizeAmount(newCatBudget),
         icon: newCatIcon,
-        color: '#0B57D0',
+        color: '#10b981',
         is_essential: newCatEssential,
       };
 
@@ -1021,7 +1008,7 @@ export default function App() {
     }
   };
 
-  const handleDeleteCategory = async (id) => {
+const handleDeleteCategory = async (id) => {
     setCatError('');
     try {
       const { error: txUnlinkErr } = await supabase
@@ -1034,10 +1021,7 @@ export default function App() {
         .from('recurring_bills')
         .update({ category_id: null })
         .eq('category_id', id);
-      if (billUnlinkErr && billUnlinkErr.code !== '42P01' && billUnlinkErr.code !== '42703') {
-        throw billUnlinkErr;
-      }
-
+if (billUnlinkErr && billUnlinkErr.code !== '42P01' && billUnlinkErr.code !== '42703') throw billUnlinkErr;
       const { error: delErr } = await supabase.from('categories').delete().eq('id', id);
       if (delErr) throw delErr;
 
@@ -1049,9 +1033,7 @@ export default function App() {
     } catch (err) {
       setCatError(err.message || 'Could not delete category.');
     }
-  };
-
-  const handleLogin = async (e) => {
+  };  const handleLogin = async (e) => {
     e.preventDefault();
     setAuthError('');
     const { error } = await supabase.auth.signInWithPassword({
@@ -1070,7 +1052,7 @@ export default function App() {
     await supabase.auth.signOut();
   };
 
-  // Native Browser WebAuthn Verification & Enrollment
+  // Native Browser WebAuthn Verification & Enrollment (Supports Hybrid QR Passkeys + Safe rpId)
   const handleVerifyPasskey = async () => {
     if (!registeredDevices.length || passkeyVerifying) return;
     setPasskeyVerifying(true);
@@ -1080,6 +1062,7 @@ export default function App() {
         throw new Error('Passkeys are not supported in this browser.');
       }
 
+      // Omit platform-only transport restriction so hybrid QR-code passkey approval works on 4th devices
       const allowCredentials = registeredDevices.map((d) => ({
         type: 'public-key',
         id: base64ToBuf(d.id),
@@ -1420,6 +1403,7 @@ export default function App() {
     );
 
     try {
+      // Atomic cycle guard so two devices cannot double-pay the same YYYY-MM cycle
       let query = supabase
         .from('recurring_bills')
         .update({ last_paid_month: nextVal })
@@ -1436,6 +1420,7 @@ export default function App() {
         setBills(previous);
         setSyncError(`Could not update bill status: ${error.message}`);
       } else if (!data || data.length === 0) {
+        // Another device already toggled this bill for the current cycle; sync silently
         await fetchAllData({ silent: true });
       }
     } finally {
@@ -1447,7 +1432,7 @@ export default function App() {
     }
   };
 
-  // Shopping List Operations
+  // Shopping List Operations (Deterministic created_at sort + Optimistic adds + Batch deletes)
   const sortShoppingItemsDeterministically = useCallback((items) => {
     return [...items].sort((a, b) => {
       const ca = String(a.created_at || '');
@@ -1750,7 +1735,6 @@ export default function App() {
       expense,
       net,
       savingsRate,
-      safeRemaining,
       unpaidBills,
       totalBills,
       dueCount: dueBillsList.length,
@@ -1763,22 +1747,6 @@ export default function App() {
     };
   }, [transactions, bills, categories, selectedTrendCatId]);
 
-  const visibleHomeTransactions = useMemo(() => {
-    const q = homeSearch.trim().toLowerCase();
-    return transactions
-      .filter((tx) => {
-        const cat = categories.find((c) => c.id === tx.category_id);
-        if (homeFilter === 'essential' && !cat?.is_essential) return false;
-        if (homeFilter === 'flexible' && (tx.type !== 'expense' || cat?.is_essential)) return false;
-        if (q) {
-          const hay = `${tx.note || ''} ${cat?.name || ''}`.toLowerCase();
-          if (!hay.includes(q)) return false;
-        }
-        return true;
-      })
-      .slice(0, q || homeFilter !== 'all' ? 20 : 8);
-  }, [transactions, categories, homeFilter, homeSearch]);
-
   const simulatedMonthlySavings = useMemo(() => {
     return analytics.spendLessOn.reduce((sum, cat) => {
       const pct = cutSliders[cat.id] ?? 15;
@@ -1787,7 +1755,8 @@ export default function App() {
     }, 0);
   }, [analytics.spendLessOn, cutSliders]);
 
-  // Global AI Controller
+  // Global AI Controller (Completely Isolated from Vault, Compact Pre-Computed Context)
+ // Global AI Controller (Completely Isolated from Vault, Compact Pre-Computed Context)
   const handleSendChat = async (promptText, imagePayload = null) => {
     const text = (promptText ?? chatInput).trim();
     if ((!text && !imagePayload) || chatLoading) return;
@@ -1800,7 +1769,7 @@ export default function App() {
     setChatLoading(true);
 
     try {
-      const shopMatch = text.match(
+        const shopMatch = text.match(
         /^add\s+(.+?)\s+(?:to|on)\s+(?:the\s+|my\s+)?(?:quick|shopping)\s+list$/i
       );
       if (shopMatch) {
@@ -1885,7 +1854,6 @@ export default function App() {
       setChatLoading(false);
     }
   };
-
   const handleChatReceiptUpload = async (e) => {
     const file = e.target.files?.[0];
     e.target.value = '';
@@ -1964,10 +1932,10 @@ export default function App() {
     recognitionRef.current = recognition;
     recognition.start();
   };
-
+  
   if (authLoading || (session && !deviceGateChecked)) {
     return (
-      <div className="min-h-[100dvh] bg-[#F6F8FC] text-[#1F1F1F] flex items-center justify-center font-medium">
+      <div className="min-h-[100dvh] bg-[#F6F8FA] text-slate-900 flex items-center justify-center font-medium">
         Loading BalanceOS...
       </div>
     );
@@ -1975,20 +1943,20 @@ export default function App() {
 
   if (!session) {
     return (
-      <div className="min-h-[100dvh] bg-[#F6F8FC] text-[#1F1F1F] flex items-center justify-center p-4">
+      <div className="min-h-[100dvh] bg-[#F6F8FA] text-slate-900 flex items-center justify-center p-4">
         <form
           onSubmit={handleLogin}
-          className="w-full max-w-sm bg-white border border-[#E1E5EA] rounded-[28px] p-6 space-y-4 shadow-lg"
+          className="w-full max-w-sm bg-white border border-slate-200/80 rounded-3xl p-6 space-y-4 shadow-xl"
         >
-          <div className="flex items-center gap-2.5 text-[#0B57D0] font-bold text-xl">
-            <div className="w-10 h-10 rounded-2xl bg-[#D3E3FD] text-[#041E49] flex items-center justify-center">
+          <div className="flex items-center gap-2.5 text-emerald-600 font-extrabold text-xl">
+            <div className="w-9 h-9 rounded-2xl bg-emerald-600 text-white flex items-center justify-center">
               <Wallet className="w-5 h-5" />
             </div>
-            <span className="text-[#1F1F1F]">BalanceOS</span>
+            <span className="text-slate-900">BalanceOS</span>
           </div>
-          <p className="text-sm text-[#444746]">Enter password to unlock.</p>
+          <p className="text-sm text-slate-500">Enter password to unlock.</p>
           {authError && (
-            <div className="text-xs text-[#B3261E] bg-[#F9DEDC] p-3 rounded-2xl">
+            <div className="text-xs text-rose-600 bg-rose-50 border border-rose-200 p-3 rounded-xl">
               {authError}
             </div>
           )}
@@ -1998,11 +1966,11 @@ export default function App() {
             placeholder="Password"
             value={password}
             onChange={(e) => setPassword(e.target.value)}
-            className="w-full bg-[#EAF1FB] border border-transparent rounded-full px-4 py-3 text-sm focus:outline-none focus:bg-white focus:border-[#0B57D0]"
+            className="w-full bg-slate-50 border border-slate-200 rounded-xl px-3.5 py-3 text-sm focus:outline-none focus:border-emerald-500"
           />
           <button
             type="submit"
-            className="w-full bg-[#0B57D0] hover:bg-[#0842A0] text-white font-semibold py-3 rounded-full transition shadow-sm"
+            className="w-full bg-emerald-600 hover:bg-emerald-500 text-white font-semibold py-3 rounded-xl transition shadow-md shadow-emerald-600/20"
           >
             Unlock
           </button>
@@ -2011,22 +1979,22 @@ export default function App() {
     );
   }
 
-  // 3-Device Passkey Gate Screen
+  // 3-Device Passkey Gate Screen (Supports Hybrid QR Passkey Approval on 4th Device)
   if (passkeyRequired) {
     return (
-      <div className="min-h-[100dvh] bg-[#F6F8FC] text-[#1F1F1F] flex items-center justify-center p-4">
-        <div className="w-full max-w-sm bg-white border border-[#E1E5EA] rounded-[28px] p-6 space-y-4 shadow-lg text-center">
-          <div className="w-12 h-12 rounded-2xl bg-[#D3E3FD] text-[#041E49] flex items-center justify-center mx-auto">
+      <div className="min-h-[100dvh] bg-[#F6F8FA] text-slate-900 flex items-center justify-center p-4">
+        <div className="w-full max-w-sm bg-white border border-slate-200/80 rounded-3xl p-6 space-y-4 shadow-xl text-center">
+          <div className="w-12 h-12 rounded-2xl bg-emerald-600 text-white flex items-center justify-center mx-auto">
             <ShieldCheck className="w-6 h-6" />
           </div>
           <div>
-            <h1 className="font-bold text-lg">Registered Device Required</h1>
-            <p className="text-xs text-[#444746] mt-1">
+            <h1 className="font-extrabold text-lg">Registered Device Required</h1>
+            <p className="text-xs text-slate-500 mt-1">
               Verify with Face ID, Touch ID, Windows Hello, or scan the QR code with one of your 3 registered phones.
             </p>
           </div>
           {passkeyError && (
-            <div className="text-xs text-[#B3261E] bg-[#F9DEDC] p-3 rounded-2xl text-left">
+            <div className="text-xs text-rose-600 bg-rose-50 border border-rose-200 p-3 rounded-xl text-left">
               {passkeyError}
             </div>
           )}
@@ -2034,17 +2002,17 @@ export default function App() {
             type="button"
             onClick={handleVerifyPasskey}
             disabled={passkeyVerifying}
-            className="w-full bg-[#0B57D0] hover:bg-[#0842A0] text-white font-semibold py-3 rounded-full transition shadow-sm disabled:opacity-50"
+            className="w-full bg-emerald-700 hover:bg-emerald-600 text-white font-semibold py-3 rounded-xl transition shadow-md disabled:opacity-50"
           >
             {passkeyVerifying ? 'Checking Device...' : 'Verify Device Passkey'}
           </button>
 
-          {registeredDevices.length === 0 && (
+          {registeredDevices.length ==0 && (
             <form
               onSubmit={handleEnrollDevicePasskey}
-              className="pt-3 border-t border-[#E1E5EA] space-y-2.5 text-left"
+              className="pt-3 border-t border-slate-100 space-y-2.5 text-left"
             >
-              <p className="text-xs font-semibold text-[#444746]">
+              <p className="text-xs font-semibold text-slate-600">
                 New phone or PC? Register this device ({registeredDevices.length}/3 slots used):
               </p>
               <div className="flex gap-2">
@@ -2053,12 +2021,12 @@ export default function App() {
                   placeholder="Name (e.g. Ora's Phone)"
                   value={newDeviceName}
                   onChange={(e) => setNewDeviceName(e.target.value)}
-                  className="flex-1 min-w-0 bg-[#EAF1FB] rounded-full px-3.5 py-2.5 text-xs focus:outline-none focus:bg-white focus:ring-1 focus:ring-[#0B57D0]"
+                  className="flex-1 min-w-0 bg-slate-50 border border-slate-200 rounded-xl px-3 py-2.5 text-xs focus:outline-none focus:border-emerald-500"
                 />
                 <button
                   type="submit"
                   disabled={enrollingDevice}
-                  className="bg-[#041E49] text-white text-xs font-semibold px-4 py-2.5 rounded-full shrink-0 disabled:opacity-50"
+                  className="bg-slate-900 hover:bg-slate-800 text-white text-xs font-semibold px-3.5 py-2.5 rounded-xl shrink-0 disabled:opacity-50"
                 >
                   {enrollingDevice ? 'Adding...' : 'Register'}
                 </button>
@@ -2069,7 +2037,7 @@ export default function App() {
           <button
             type="button"
             onClick={handleSignOut}
-            className="text-xs font-semibold text-[#444746] hover:text-[#1F1F1F] pt-1"
+            className="text-xs font-semibold text-slate-400 hover:text-slate-600 pt-1"
           >
             Sign out
           </button>
@@ -2078,100 +2046,76 @@ export default function App() {
     );
   }
 
-  // Gmail Material 3 Surface Tokens
-  const pageBg = darkMode ? 'bg-[#111315] text-[#E3E3E3]' : 'bg-[#F6F8FC] text-[#1F1F1F]';
-  const headerBg = darkMode ? 'bg-[#111315]/90' : 'bg-[#F6F8FC]/90';
-  const cardBg = darkMode
-    ? 'bg-[#1B1E22] border-[#2C3036]'
-    : 'bg-white border-[#E1E5EA] shadow-[0_1px_2px_rgba(16,24,40,0.04)]';
-  const subText = darkMode ? 'text-[#A0A4AB]' : 'text-[#444746]';
-  const pillSearchBg = darkMode ? 'bg-[#1E2329] text-[#E3E3E3]' : 'bg-[#EAF1FB] text-[#1F1F1F]';
-  const tonalPillActive = darkMode
-    ? 'bg-[#004A77] text-[#C2E7FF] border-transparent'
-    : 'bg-[#D3E3FD] text-[#041E49] border-transparent';
-  const tonalPillIdle = darkMode
-    ? 'bg-transparent border-[#3C4043] text-[#C4C7C5] hover:bg-[#1E2329]'
-    : 'bg-white border-[#C4C7C5] text-[#444746] hover:bg-[#F0F4F9]';
+  const pageBg =
+    activePage === 'recipes'
+      ? darkMode
+        ? 'bg-zinc-950 text-zinc-100'
+        : 'bg-[#FBF8F3] text-stone-900'
+      : darkMode
+      ? 'bg-zinc-950 text-zinc-100'
+      : 'bg-[#F6F8FA] text-slate-900';
 
-  // Gmail Inbox-Style Ledger Row
+  const headerBg = darkMode
+    ? 'bg-zinc-950/85'
+    : activePage === 'recipes'
+    ? 'bg-[#FBF8F3]/85'
+    : 'bg-[#F6F8FA]/85';
+
+  const cardBg =
+    activePage === 'recipes'
+      ? darkMode
+        ? 'bg-zinc-900 border-zinc-800'
+        : 'bg-[#FFFDF9] border-stone-200/90 shadow-[0_2px_10px_-3px_rgba(28,25,23,0.06)]'
+      : darkMode
+      ? 'bg-zinc-900 border-zinc-800'
+      : 'bg-white border-slate-200/80 shadow-[0_2px_10px_-3px_rgba(15,23,42,0.06)]';
+
+  const subText = darkMode ? 'text-zinc-400' : 'text-slate-500';
+
   const renderTransactionRow = (tx) => {
     const cat = categories.find((c) => c.id === tx.category_id);
-    const IconComp = (cat && CATEGORY_ICONS[cat.icon]) || null;
-    const isIncome = tx.type === 'income';
-    const displayName = tx.note || cat?.name || 'Transaction';
-    const monogram = getMonogram(displayName);
-
+    const IconComp = (cat && CATEGORY_ICONS[cat.icon]) || Tag;
     return (
       <div
         key={tx.id}
-        className={`flex items-center justify-between py-3 px-2 rounded-2xl transition ${
-          darkMode ? 'hover:bg-[#23272D]' : 'hover:bg-[#F2F6FC]'
+        className={`flex items-center justify-between p-2.5 rounded-2xl border ${
+          darkMode ? 'bg-zinc-950/60 border-zinc-800' : 'bg-slate-50/80 border-slate-100'
         }`}
       >
         <div className="flex items-center gap-3 min-w-0">
           <div
-            className={`w-10 h-10 rounded-full flex items-center justify-center shrink-0 text-xs font-bold ${
-              isIncome
-                ? darkMode
-                  ? 'bg-emerald-500/20 text-emerald-300'
-                  : 'bg-[#CEEAD6] text-[#0D652D]'
+            className={`w-9 h-9 rounded-xl flex items-center justify-center shrink-0 ${
+              tx.type === 'income'
+                ? 'bg-emerald-500/15 text-emerald-600'
                 : darkMode
-                ? 'bg-[#282D35] text-[#C2E7FF]'
-                : 'bg-[#EAF1FB] text-[#0B57D0]'
+                ? 'bg-zinc-800 text-zinc-300'
+                : 'bg-white border border-slate-200/80 text-slate-600'
             }`}
           >
-            {IconComp ? <IconComp className="w-4 h-4" /> : monogram}
+            <IconComp className="w-4 h-4" />
           </div>
-          <div className="min-w-0">
-            <p className="text-[14px] font-semibold truncate leading-snug">{displayName}</p>
-            <div className="flex items-center gap-1.5 mt-0.5 flex-wrap">
-              <span className={`text-[11px] ${subText}`}>
-                {isIncome ? 'Income' : cat?.name || 'General'}
-              </span>
-              {cat && (
-                <span
-                  className={`text-[10px] font-semibold px-2 py-0.2 rounded-md ${
-                    isIncome
-                      ? darkMode
-                        ? 'bg-emerald-500/15 text-emerald-300'
-                        : 'bg-[#E6F4EA] text-[#137333]'
-                      : cat.is_essential
-                      ? darkMode
-                        ? 'bg-[#004A77]/60 text-[#C2E7FF]'
-                        : 'bg-[#E8F0FE] text-[#1967D2]'
-                      : darkMode
-                      ? 'bg-[#2C3036] text-[#C4C7C5]'
-                      : 'bg-[#F1F3F4] text-[#444746]'
-                  }`}
-                >
-                  {cat.is_essential ? 'Essential' : 'Flexible'}
-                </span>
-              )}
-            </div>
-          </div>
-        </div>
-
-        <div className="flex items-center gap-2 shrink-0 pl-2">
-          <div className="text-right">
-            <p className={`text-[11px] ${subText}`}>{formatDisplayDate(tx.spent_at)}</p>
-            <p
-              className={`text-[14px] font-bold tabular-nums mt-0.5 ${
-                isIncome
-                  ? darkMode
-                    ? 'text-emerald-400'
-                    : 'text-[#137333]'
-                  : ''
-              }`}
-            >
-              {isIncome ? '+' : ''}
-              {formatILS(tx.amount)}
+          <div className="truncate">
+            <p className="text-sm font-semibold truncate">{tx.note || cat?.name || 'Transaction'}</p>
+            <p className={`text-[11px] ${subText}`}>
+              {cat?.name ? `${cat.name} • ` : ''}
+              {formatDisplayDate(tx.spent_at)}
             </p>
           </div>
+        </div>
+        <div className="flex items-center gap-2 shrink-0">
+          <span
+            className={`text-sm font-bold tabular-nums ${
+              tx.type === 'income' ? 'text-emerald-600' : ''
+            }`}
+          >
+            {tx.type === 'income' ? '+' : '-'}
+            {formatILS(tx.amount)}
+          </span>
           <button
             type="button"
             disabled={Boolean(deletingTxIds[tx.id])}
             onClick={() => handleDeleteTransaction(tx.id)}
-            className="p-1.5 rounded-full opacity-35 hover:opacity-100 hover:text-rose-500 disabled:opacity-20"
+            className="p-1 rounded-lg opacity-40 hover:opacity-100 hover:text-rose-500 disabled:opacity-20"
             title="Delete transaction"
           >
             <Trash2 className="w-3.5 h-3.5" />
@@ -2184,16 +2128,12 @@ export default function App() {
   const renderDonationRow = (d) => (
     <div
       key={d.id}
-      className={`flex items-center justify-between py-2.5 px-2 rounded-2xl transition ${
-        darkMode ? 'hover:bg-[#23272D]' : 'hover:bg-[#F2F6FC]'
+      className={`flex items-center justify-between p-2.5 rounded-2xl border ${
+        darkMode ? 'bg-zinc-950/60 border-zinc-800' : 'bg-slate-50/80 border-slate-100'
       }`}
     >
       <div className="flex items-center gap-3 min-w-0">
-        <div
-          className={`w-10 h-10 rounded-full flex items-center justify-center shrink-0 ${
-            darkMode ? 'bg-[#004A77] text-[#C2E7FF]' : 'bg-[#D3E3FD] text-[#041E49]'
-          }`}
-        >
+        <div className="w-9 h-9 rounded-xl bg-emerald-500/15 text-emerald-600 flex items-center justify-center shrink-0">
           <Heart className="w-4 h-4" />
         </div>
         <div className="truncate">
@@ -2202,17 +2142,13 @@ export default function App() {
         </div>
       </div>
       <div className="flex items-center gap-2 shrink-0">
-        <span
-          className={`text-sm font-bold tabular-nums ${
-            darkMode ? 'text-[#7CACF8]' : 'text-[#0B57D0]'
-          }`}
-        >
+        <span className="text-sm font-bold text-emerald-600 tabular-nums">
           -{formatILS(d.amount)}
         </span>
         <button
           type="button"
           onClick={() => handleDeleteDonation(d.id)}
-          className="p-1 rounded-full opacity-40 hover:opacity-100 hover:text-rose-500"
+          className="p-1 rounded-lg opacity-40 hover:opacity-100 hover:text-rose-500"
           title="Delete donation"
         >
           <Trash2 className="w-3.5 h-3.5" />
@@ -2225,216 +2161,124 @@ export default function App() {
 
   return (
     <div className={`min-h-[100dvh] ${pageBg} flex justify-center`}>
-      <div className="w-full max-w-md min-h-[100dvh] flex flex-col pb-[calc(6.5rem+env(safe-area-inset-bottom))]">
-        {/* Gmail Signature Top Search Pill Bar */}
+      <div className="w-full max-w-md min-h-[100dvh] flex flex-col pb-[calc(7rem+env(safe-area-inset-bottom))]">
+        {/* Top Header with 3-Line Menu Switcher */}
         <header
-          className={`px-4 pt-[calc(0.9rem+env(safe-area-inset-top))] pb-2.5 sticky top-0 z-30 backdrop-blur-md ${headerBg}`}
+          className={`px-4 pt-[calc(1.25rem+env(safe-area-inset-top))] pb-3 flex items-center justify-between sticky top-0 z-30 backdrop-blur-md ${headerBg}`}
         >
-          <div className="relative">
-            <div
-              className={`h-12 rounded-full px-2.5 flex items-center gap-2 transition shadow-xs ${pillSearchBg}`}
+          <div className="relative flex items-center gap-2.5">
+            <button
+              type="button"
+              onClick={() => setShowNavMenu((v) => !v)}
+              className={`p-2 rounded-xl border transition ${cardBg} hover:border-emerald-500`}
+              title="Switch section"
             >
-              <button
-                type="button"
-                onClick={() => {
-                  setShowProfileMenu(false);
-                  setShowNavMenu((v) => !v);
-                }}
-                className={`p-2 rounded-full transition ${
-                  darkMode ? 'hover:bg-white/10' : 'hover:bg-black/5'
-                }`}
-                title="Navigation menu"
-              >
-                <Menu className="w-5 h-5" />
-              </button>
+              <Menu className="w-4 h-4" />
+            </button>
 
-              <input
-                type="text"
-                value={activePage === 'recipes' ? recipeSearch : homeSearch}
-                onChange={(e) => {
-                  if (activePage === 'recipes') {
-                    setRecipeSearch(e.target.value);
-                  } else {
-                    setHomeSearch(e.target.value);
-                    if (activePage !== 'balance') setActivePage('balance');
-                    if (activeTab !== 'home') setActiveTab('home');
-                  }
-                }}
-                placeholder="Search transactions & AI assistant..."
-                className="flex-1 min-w-0 bg-transparent text-sm placeholder:opacity-70 focus:outline-none"
-              />
-
-              {(activePage === 'recipes' ? recipeSearch : homeSearch) && (
-                <button
-                  type="button"
-                  onClick={() => {
-                    setHomeSearch('');
-                    setRecipeSearch('');
-                  }}
-                  className="p-1.5 rounded-full opacity-60 hover:opacity-100"
-                  title="Clear search"
-                >
-                  <X className="w-4 h-4" />
-                </button>
-              )}
-
-              {activePage !== 'vault' && (
-                <button
-                  type="button"
-                  onClick={() => setShowFloatingAi((v) => !v)}
-                  className={`p-2 rounded-full transition ${
-                    showFloatingAi
-                      ? darkMode
-                        ? 'bg-[#004A77] text-[#C2E7FF]'
-                        : 'bg-[#D3E3FD] text-[#041E49]'
-                      : darkMode
-                      ? 'hover:bg-white/10'
-                      : 'hover:bg-black/5'
+            <div>
+              <h1 className="font-extrabold text-lg tracking-tight flex items-center gap-2">
+                <span
+                  className={`w-2.5 h-2.5 rounded-full inline-block ${
+                    activePage === 'maaser' ? 'bg-slate-600' : 'bg-emerald-500'
                   }`}
-                  title="Voice & AI Assistant"
-                >
-                  <Mic className="w-4 h-4" />
-                </button>
-              )}
-
-              <button
-                type="button"
-                onClick={() => {
-                  setShowNavMenu(false);
-                  setShowProfileMenu((v) => !v);
-                }}
-                className="w-8 h-8 rounded-full bg-[#0B57D0] text-white font-bold text-xs flex items-center justify-center shrink-0 shadow-xs"
-                title="Account & Theme"
-              >
-                L
-              </button>
+                />
+                {activePage === 'maaser' && 'מעשרות'}
+                {activePage === 'shopping' && 'Shopping List'}
+                {activePage === 'recipes' && 'Recipes'}
+                {activePage === 'vault' && 'Vault'}
+                {activePage === 'balance' && 'BalanceOS'}
+              </h1>
+              <p className={`text-xs font-medium ${subText}`}>
+                {activePage === 'maaser' && 'מעשרות • ₪ ILS'}
+                {activePage === 'shopping' && 'Quick List & Reusable Lists'}
+                {activePage === 'recipes' && 'Baking & Cooking'}
+                {activePage === 'vault' && 'Encrypted IDs, Cards & Docs'}
+                {activePage === 'balance' &&
+                  `${new Date().toLocaleString('en-US', { month: 'long', year: 'numeric' })} • ₪ ILS`}
+              </p>
             </div>
 
-            {/* Gmail Slide-Out Drawer Menu */}
+            {/* Unified Dropdown Menu */}
             {showNavMenu && (
               <>
                 <div className="fixed inset-0 z-40" onClick={() => setShowNavMenu(false)} />
                 <div
-                  className={`absolute left-0 top-14 z-50 w-72 rounded-[28px] border p-2.5 shadow-2xl space-y-1 ${
+                  className={`absolute left-0 top-12 z-50 w-64 rounded-2xl border p-1.5 shadow-2xl space-y-1 ${
                     darkMode
-                      ? 'bg-[#1E2329] border-[#2C3036] text-[#E3E3E3]'
-                      : 'bg-white border-[#E1E5EA] text-[#1F1F1F]'
+                      ? 'bg-zinc-900 border-zinc-800 text-zinc-100'
+                      : 'bg-white border-slate-200 text-slate-900'
                   }`}
                 >
-                  <div className="px-3.5 py-2 flex items-center gap-2">
-                    <span className="font-bold text-base tracking-tight text-[#0B57D0]">
-                      BalanceOS
-                    </span>
-                    <span className={`text-[11px] ${subText}`}>• ₪ ILS</span>
-                  </div>
-
                   {[
-                    { id: 'balance', label: 'Balance', sub: 'Household balance & bills', Icon: Wallet },
+                    { id: 'balance', label: 'BalanceOS', sub: 'Household balance & bills', Icon: Wallet },
                     { id: 'maaser', label: 'מעשרות', sub: '10% Maaser & deductions', Icon: Heart },
-                    { id: 'shopping', label: 'Shopping', sub: 'Quick & saved lists', Icon: ShoppingCart },
+                    { id: 'shopping', label: 'Shopping List', sub: 'Quick & saved lists', Icon: ShoppingCart },
                     { id: 'recipes', label: 'Recipes', sub: 'Baking & cooking notes', Icon: ChefHat },
                     { id: 'vault', label: 'Vault', sub: 'Encrypted IDs, cards & docs', Icon: Lock },
-                  ].map(({ id, label, sub, Icon }) => {
-                    const isSelected = activePage === id;
-                    return (
-                      <button
-                        key={id}
-                        type="button"
-                        onClick={() => {
-                          setActivePage(id);
-                          setListDetailOpen(false);
-                          setShopMode(false);
-                          setInCartOpen(false);
-                          setSelectedRecipeCategory(null);
-                          setExpandedRecipeId(null);
-                          setRecipeSearch('');
-                          setShowNavMenu(false);
-                        }}
-                        className={`w-full flex items-center justify-between px-4 py-3 rounded-full text-left text-xs font-semibold transition ${
-                          isSelected
-                            ? tonalPillActive
-                            : darkMode
-                            ? 'hover:bg-white/5'
-                            : 'hover:bg-[#F2F6FC]'
-                        }`}
-                      >
-                        <div className="flex items-center gap-3">
-                          <Icon className="w-4 h-4 shrink-0" />
-                          <div>
-                            <p className="font-bold text-[13px]">{label}</p>
-                            <p className={`text-[10px] ${isSelected ? 'opacity-80' : subText}`}>
-                              {sub}
-                            </p>
-                          </div>
+                  ].map(({ id, label, sub, Icon }) => (
+                    <button
+                      key={id}
+                      type="button"
+                      onClick={() => {
+                        setActivePage(id);
+                        setListDetailOpen(false);
+setShopMode(false);
+setInCartOpen(false);
+                        setSelectedRecipeCategory(null);
+                        setExpandedRecipeId(null);
+                        setRecipeSearch('');
+                        setShowNavMenu(false);
+                      }}
+                      className={`w-full flex items-center justify-between px-3 py-2.5 rounded-xl text-left text-xs font-semibold transition ${
+                        activePage === id
+                          ? 'bg-emerald-700 text-white'
+                          : darkMode
+                          ? 'hover:bg-zinc-800'
+                          : 'hover:bg-slate-100'
+                      }`}
+                    >
+                      <div className="flex items-center gap-2.5">
+                        <Icon className="w-4 h-4 shrink-0" />
+                        <div>
+                          <p className="font-bold">{label}</p>
+                          <p className={`text-[10px] ${activePage === id ? 'text-emerald-100' : subText}`}>
+                            {sub}
+                          </p>
                         </div>
-                        {isSelected && <Check className="w-4 h-4" />}
-                      </button>
-                    );
-                  })}
-                </div>
-              </>
-            )}
-
-            {/* Profile / Theme / Sign Out Popover */}
-            {showProfileMenu && (
-              <>
-                <div className="fixed inset-0 z-40" onClick={() => setShowProfileMenu(false)} />
-                <div
-                  className={`absolute right-0 top-14 z-50 w-60 rounded-[24px] border p-2 shadow-2xl space-y-1 ${
-                    darkMode
-                      ? 'bg-[#1E2329] border-[#2C3036] text-[#E3E3E3]'
-                      : 'bg-white border-[#E1E5EA] text-[#1F1F1F]'
-                  }`}
-                >
-                  <div className="px-3 py-2 border-b border-[#E1E5EA] dark:border-[#2C3036]">
-                    <p className="text-xs font-bold">Levi &amp; Ora Gordon</p>
-                    <p className={`text-[11px] truncate ${subText}`}>{DEFAULT_LOGIN_EMAIL}</p>
-                  </div>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setDarkMode(!darkMode);
-                      setShowProfileMenu(false);
-                    }}
-                    className={`w-full flex items-center gap-2.5 px-3 py-2.5 rounded-full text-xs font-semibold ${
-                      darkMode ? 'hover:bg-white/5' : 'hover:bg-[#F2F6FC]'
-                    }`}
-                  >
-                    {darkMode ? <Sun className="w-4 h-4" /> : <Moon className="w-4 h-4" />}
-                    <span>{darkMode ? 'Switch to Light Mode' : 'Switch to Dark Mode'}</span>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setShowProfileMenu(false);
-                      setDeviceStatusMsg('');
-                      setShowDevicesModal(true);
-                    }}
-                    className={`w-full flex items-center gap-2.5 px-3 py-2.5 rounded-full text-xs font-semibold ${
-                      darkMode ? 'hover:bg-white/5' : 'hover:bg-[#F2F6FC]'
-                    }`}
-                  >
-                    <KeyRound className="w-4 h-4" />
-                    <span>Approved Devices ({registeredDevices.length}/3)</span>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={handleSignOut}
-                    className="w-full flex items-center gap-2.5 px-3 py-2.5 rounded-full text-xs font-semibold text-rose-600 hover:bg-rose-500/10"
-                  >
-                    <LogOut className="w-4 h-4" />
-                    <span>Sign out</span>
-                  </button>
+                      </div>
+                      {activePage === id && <Check className="w-4 h-4" />}
+                    </button>
+                  ))}
                 </div>
               </>
             )}
           </div>
+
+          <div className="flex items-center gap-1.5">
+            <button
+              type="button"
+              onClick={() => setDarkMode(!darkMode)}
+              className={`p-2 rounded-full border ${cardBg}`}
+              title="Toggle theme"
+            >
+              {darkMode ? <Sun className="w-4 h-4 text-slate-300" /> : <Moon className="w-4 h-4 text-slate-600" />}
+            </button>
+            <button
+              type="button"
+              onClick={handleSignOut}
+              className={`p-2 rounded-full border ${cardBg}`}
+              title="Sign out"
+            >
+              <LogOut className="w-4 h-4" />
+            </button>
+          </div>
         </header>
 
         {/* Main Content */}
-        <main className="px-4 space-y-4 flex-1">
+        <main className="px-4 space-y-5 flex-1">
           {syncError && (
-            <div className="flex items-center justify-between gap-2 text-xs text-[#B3261E] bg-[#F9DEDC] px-4 py-2.5 rounded-2xl">
+            <div className="flex items-center justify-between gap-2 text-xs text-rose-700 bg-rose-50 border border-rose-200 px-3.5 py-2.5 rounded-2xl">
               <div className="flex items-center gap-2 min-w-0">
                 <AlertCircle className="w-4 h-4 shrink-0" />
                 <span className="truncate">{syncError}</span>
@@ -2442,7 +2286,7 @@ export default function App() {
               <button
                 type="button"
                 onClick={() => setSyncError('')}
-                className="opacity-70 hover:opacity-100 shrink-0"
+                className="text-rose-500 hover:text-rose-700 shrink-0"
               >
                 <X className="w-4 h-4" />
               </button>
@@ -2471,45 +2315,22 @@ export default function App() {
           {/* ================= מעשרות ================= */}
           {activePage === 'maaser' && (
             <>
-              <div className="pt-1">
-                <h1 className="text-[22px] font-bold tracking-tight">מעשרות</h1>
-                <p className={`text-xs ${subText}`}>10% Household Ma&apos;aser • ₪ ILS</p>
-              </div>
-
-              <div
-                className={`rounded-[24px] p-5 ${
-                  darkMode ? 'bg-[#004A77]/55 text-[#E3E3E3]' : 'bg-[#D3E3FD] text-[#041E49]'
-                }`}
-              >
-                <p className="text-xs font-semibold opacity-80">יתרה למעשרות</p>
+              <div className="rounded-3xl p-5 bg-gradient-to-br from-[#062E24] via-[#0A3D30] to-[#0F513E] text-white shadow-xl shadow-emerald-950/15 text-center">
+                <p className="text-[11px] font-semibold uppercase tracking-wider text-emerald-200/80">
+                  יתרה למעשרות
+                </p>
                 <p className="text-3xl font-extrabold mt-1 tracking-tight tabular-nums">
                   {formatILS(maaserStats.remainingToGive)}
                 </p>
-                <div className="flex flex-wrap gap-2 mt-3">
-                  <span
-                    className={`text-[11px] font-semibold px-3 py-1 rounded-full ${
-                      darkMode ? 'bg-black/25' : 'bg-white/80'
-                    }`}
-                  >
-                    Required: {formatILS(maaserStats.maaserRequired)}
+                {maaserStats.extraCredit > 0 && (
+                  <span className="inline-block mt-1.5 text-[11px] font-semibold bg-emerald-400/20 text-emerald-200 px-2.5 py-0.5 rounded-full">
+                    זכות: +{formatILS(maaserStats.extraCredit)}
                   </span>
-                  <span
-                    className={`text-[11px] font-semibold px-3 py-1 rounded-full ${
-                      darkMode ? 'bg-black/25' : 'bg-white/80'
-                    }`}
-                  >
-                    Given: {formatILS(maaserStats.totalGiven)}
-                  </span>
-                  {maaserStats.extraCredit > 0 && (
-                    <span className="text-[11px] font-semibold px-3 py-1 rounded-full bg-[#CEEAD6] text-[#0D652D]">
-                      זכות: +{formatILS(maaserStats.extraCredit)}
-                    </span>
-                  )}
-                </div>
+                )}
               </div>
 
               {maaserError && (
-                <p className="text-xs text-[#B3261E] bg-[#F9DEDC] p-3 rounded-2xl">
+                <p className="text-xs text-rose-600 bg-rose-50 border border-rose-200 p-3 rounded-2xl">
                   {maaserError}
                 </p>
               )}
@@ -2520,22 +2341,18 @@ export default function App() {
                   setMaaserError('');
                   setShowManualMaaserModal(true);
                 }}
-                className={`w-full font-semibold py-3 rounded-full text-sm transition ${
-                  darkMode
-                    ? 'bg-[#004A77] text-[#C2E7FF] hover:bg-[#005C94]'
-                    : 'bg-[#C2E7FF] text-[#001D35] hover:bg-[#B2DDFD]'
-                }`}
+                className="w-full bg-emerald-700 hover:bg-emerald-600 text-white font-bold py-3.5 rounded-2xl text-sm shadow-md shadow-emerald-900/20 transition"
               >
-                + Add Manual Ma&apos;aser
+                Add Manual Ma'aser
               </button>
 
-              <form onSubmit={handleAddDonation} className={`border rounded-[24px] p-5 space-y-3 ${cardBg}`}>
+              <form onSubmit={handleAddDonation} className={`border rounded-3xl p-5 space-y-3 ${cardBg}`}>
                 <div className="flex items-center justify-between">
                   <div>
-                    <h2 className="font-bold text-[15px]">הוספת תרומה</h2>
+                    <h2 className="font-bold text-[15px] tracking-tight">הוספת תרומה</h2>
                     <p className={`text-xs ${subText}`}>Deducts from your מעשרות balance</p>
                   </div>
-                  <Heart className="w-4 h-4 text-[#0B57D0]" />
+                  <Heart className="w-4 h-4 text-emerald-600" />
                 </div>
 
                 <input
@@ -2544,8 +2361,8 @@ export default function App() {
                   placeholder="Recipient (e.g., Yad Eliezer, Kollel)"
                   value={donationRecipient}
                   onChange={(e) => setDonationRecipient(e.target.value)}
-                  className={`w-full rounded-2xl px-3.5 py-2.5 text-sm border focus:outline-none focus:border-[#0B57D0] ${
-                    darkMode ? 'bg-[#111315] border-[#2C3036]' : 'bg-[#F6F8FC] border-[#E1E5EA]'
+                  className={`w-full rounded-xl px-3.5 py-2.5 text-sm border focus:outline-none focus:border-emerald-500 ${
+                    darkMode ? 'bg-zinc-950 border-zinc-800' : 'bg-slate-50 border-slate-200'
                   }`}
                 />
 
@@ -2560,8 +2377,8 @@ export default function App() {
                     placeholder="Amount in ₪"
                     value={donationAmount}
                     onChange={(e) => setDonationAmount(e.target.value)}
-                    className={`w-full rounded-2xl px-3.5 py-2.5 text-sm font-bold border focus:outline-none focus:border-[#0B57D0] ${
-                      darkMode ? 'bg-[#111315] border-[#2C3036]' : 'bg-[#F6F8FC] border-[#E1E5EA]'
+                    className={`w-full rounded-xl px-3.5 py-2.5 text-sm font-extrabold border focus:outline-none focus:border-emerald-500 ${
+                      darkMode ? 'bg-zinc-950 border-zinc-800' : 'bg-slate-50 border-slate-200'
                     }`}
                   />
                   <ModernDatePicker
@@ -2575,17 +2392,19 @@ export default function App() {
                 <button
                   type="submit"
                   disabled={savingDonation}
-                  className="w-full bg-[#0B57D0] hover:bg-[#0842A0] text-white font-semibold py-3 rounded-full shadow-xs transition disabled:opacity-50"
+                  className="w-full bg-emerald-700 hover:bg-emerald-600 text-white font-bold py-3 rounded-xl shadow-md shadow-emerald-900/20 transition disabled:opacity-50"
                 >
                   {savingDonation ? 'Deducting...' : 'Deduct from מעשרות'}
                 </button>
               </form>
 
-              <section className={`border rounded-[24px] p-4 space-y-2 ${cardBg}`}>
-                <div className="flex items-center justify-between gap-2 px-1">
+              <section className={`border rounded-3xl p-5 space-y-3 ${cardBg}`}>
+                <div className="flex items-center justify-between gap-2">
                   <div>
-                    <h2 className="font-bold text-[15px]">Recent מעשרות ({donations.length})</h2>
-                    <p className={`text-[11px] font-semibold tabular-nums ${subText}`}>
+                    <h2 className="font-bold text-[15px] tracking-tight">
+                      Recent מעשרות ({donations.length})
+                    </h2>
+                    <p className="text-[11px] font-semibold text-emerald-600 tabular-nums">
                       All-Time Total: {formatILS(maaserStats.totalGiven)}
                     </p>
                   </div>
@@ -2594,19 +2413,16 @@ export default function App() {
                     <button
                       type="button"
                       onClick={() => setShowFullMaaserModal(true)}
-                      className={`text-[11px] font-semibold px-3 py-1.5 rounded-full transition ${
-                        darkMode ? 'bg-[#282D35] text-[#E3E3E3]' : 'bg-[#EAF1FB] text-[#041E49]'
-                      }`}
+                      className="text-[11px] font-semibold px-2.5 py-1.5 rounded-full bg-slate-100 dark:bg-zinc-800 hover:text-emerald-600 transition"
                     >
-                      Full History
+                      Full מעשרות
                     </button>
                     <button
                       type="button"
                       onClick={handleExportMaaserExcel}
                       disabled={donations.length === 0}
-                      className={`text-[11px] font-semibold px-3 py-1.5 rounded-full flex items-center gap-1 transition shrink-0 disabled:opacity-40 ${
-                        darkMode ? 'bg-[#004A77] text-[#C2E7FF]' : 'bg-[#D3E3FD] text-[#041E49]'
-                      }`}
+                      className="text-[11px] font-semibold text-emerald-700 bg-emerald-500/10 hover:bg-emerald-500/15 disabled:opacity-40 px-2.5 py-1.5 rounded-full flex items-center gap-1 transition shrink-0"
+                      title="Export all maasrot given to Excel"
                     >
                       <Download className="w-3.5 h-3.5" />
                       <span>Excel</span>
@@ -2615,35 +2431,30 @@ export default function App() {
                 </div>
 
                 {donations.length === 0 ? (
-                  <p className={`text-xs px-1 py-2 ${subText}`}>No donations logged yet.</p>
+                  <p className={`text-xs ${subText}`}>No donations logged yet.</p>
                 ) : (
-                  <div className="divide-y divide-[#E1E5EA]/60 dark:divide-[#2C3036]">
-                    {donations.slice(0, 5).map(renderDonationRow)}
-                  </div>
+                  <div className="space-y-2">{donations.slice(0, 5).map(renderDonationRow)}</div>
                 )}
               </section>
             </>
           )}
 
-          {/* ================= SHOPPING LIST ================= */}
+        {/* ================= SHOPPING LIST ================= */}
           {activePage === 'shopping' && !listDetailOpen && (
             <>
-              <div className="pt-1">
-                <h1 className="text-[22px] font-bold tracking-tight">Shopping Lists</h1>
-                <p className={`text-xs ${subText}`}>Quick items &amp; reusable household lists</p>
-              </div>
-
-              <section className={`border rounded-[24px] p-5 space-y-3 ${cardBg}`}>
+              <section className={`border rounded-3xl p-5 space-y-3 ${cardBg}`}>
                 <div className="flex items-center justify-between">
                   <div>
-                    <h2 className="font-bold text-[15px]">Quick List</h2>
-                    <p className={`text-xs ${subText}`}>Fast one-off items</p>
+                    <h2 className="font-bold text-[15px] tracking-tight">Quick List</h2>
+                    <p className={`text-xs ${subText}`}>
+                      Just need eggs or one quick item? Add it right here.
+                    </p>
                   </div>
                   {quickList && (
                     <button
                       type="button"
                       onClick={() => resetShoppingList(quickList.id)}
-                      className={`text-xs font-semibold flex items-center gap-1 ${subText} hover:text-[#0B57D0]`}
+                      className={`text-xs font-semibold flex items-center gap-1 ${subText} hover:text-emerald-600`}
                     >
                       <RotateCcw className="w-3.5 h-3.5" /> Reset
                     </button>
@@ -2670,14 +2481,14 @@ export default function App() {
                     type="text"
                     value={quickItemInput}
                     onChange={(e) => setQuickItemInput(e.target.value)}
-                    placeholder="Add item (e.g. eggs, bread, milk)..."
-                    className={`flex-1 rounded-full px-4 py-2.5 text-sm border focus:outline-none focus:border-[#0B57D0] ${
-                      darkMode ? 'bg-[#111315] border-[#2C3036]' : 'bg-[#F6F8FC] border-[#E1E5EA]'
+                    placeholder="Add item (e.g. eggs, bread, apple)..."
+                    className={`flex-1 rounded-xl px-3.5 py-2.5 text-sm border focus:outline-none focus:border-emerald-500 ${
+                      darkMode ? 'bg-zinc-950 border-zinc-800' : 'bg-slate-50 border-slate-200'
                     }`}
                   />
                   <button
                     type="submit"
-                    className="bg-[#0B57D0] hover:bg-[#0842A0] text-white font-semibold px-5 py-2.5 rounded-full text-sm"
+                    className="bg-emerald-700 hover:bg-emerald-600 text-white font-semibold px-4 py-2.5 rounded-xl text-sm"
                   >
                     Add
                   </button>
@@ -2689,10 +2500,8 @@ export default function App() {
                     .map((item) => (
                       <div
                         key={item.id}
-                        className={`inline-flex items-center gap-2 rounded-full px-3.5 py-1.5 text-xs font-semibold border ${
-                          darkMode
-                            ? 'bg-[#111315] border-[#2C3036]'
-                            : 'bg-[#EAF1FB] border-transparent text-[#041E49]'
+                        className={`inline-flex items-center gap-2 rounded-2xl px-3 py-1.5 text-sm border ${
+                          darkMode ? 'bg-zinc-950 border-zinc-800' : 'bg-slate-50 border-slate-200/80'
                         }`}
                       >
                         <button
@@ -2700,12 +2509,12 @@ export default function App() {
                           onClick={() => toggleShoppingItemInCart(item)}
                           className="inline-flex items-center gap-1.5"
                         >
-                          <span>{item.name}</span>
+                          <span className="font-medium">{item.name}</span>
                         </button>
                         <button
                           type="button"
                           onClick={() => deleteShoppingItem(item.id)}
-                          className="opacity-60 hover:text-rose-500"
+                          className="text-slate-400 hover:text-rose-500"
                         >
                           <X className="w-3.5 h-3.5" />
                         </button>
@@ -2714,10 +2523,10 @@ export default function App() {
                 </div>
               </section>
 
-              <section className={`border rounded-[24px] p-5 space-y-4 ${cardBg}`}>
+              <section className={`border rounded-3xl p-5 space-y-4 ${cardBg}`}>
                 <div>
-                  <h2 className="font-bold text-[15px]">Saved Lists</h2>
-                  <p className={`text-xs ${subText}`}>Tap a list to open and shop</p>
+                  <h2 className="font-bold text-[15px] tracking-tight">Saved Shopping Lists</h2>
+                  <p className={`text-xs ${subText}`}>Tap a list to open and add items</p>
                 </div>
 
                 <form onSubmit={handleCreateShoppingList} className="flex gap-2">
@@ -2726,16 +2535,14 @@ export default function App() {
                     value={newListNameInput}
                     onChange={(e) => setNewListNameInput(e.target.value)}
                     placeholder="New list (e.g. Supermarket, Shabbat)..."
-                    className={`flex-1 rounded-full px-4 py-2.5 text-xs border focus:outline-none focus:border-[#0B57D0] ${
-                      darkMode ? 'bg-[#111315] border-[#2C3036]' : 'bg-[#F6F8FC] border-[#E1E5EA]'
+                    className={`flex-1 rounded-xl px-3.5 py-2.5 text-xs border focus:outline-none focus:border-emerald-500 ${
+                      darkMode ? 'bg-zinc-950 border-zinc-800' : 'bg-slate-50 border-slate-200'
                     }`}
                   />
                   <button
                     type="submit"
                     disabled={creatingList}
-                    className={`text-xs font-semibold px-4 py-2.5 rounded-full disabled:opacity-50 shrink-0 ${
-                      darkMode ? 'bg-[#004A77] text-[#C2E7FF]' : 'bg-[#D3E3FD] text-[#041E49]'
-                    }`}
+                    className="bg-slate-900 dark:bg-zinc-700 text-white text-xs font-semibold px-4 py-2.5 rounded-xl disabled:opacity-50 shrink-0"
                   >
                     + List
                   </button>
@@ -2744,7 +2551,7 @@ export default function App() {
                 {customLists.length === 0 ? (
                   <p className={`text-xs ${subText}`}>No saved lists yet. Create one above.</p>
                 ) : (
-                  <div className="divide-y divide-[#E1E5EA]/60 dark:divide-[#2C3036]">
+                  <div className="space-y-2">
                     {customLists.map((lst) => {
                       const remainingCount = shoppingItems.filter(
                         (i) => i.list_id === lst.id && !i.in_cart
@@ -2759,16 +2566,16 @@ export default function App() {
                             setConfirmDeleteListId(null);
                             setListDetailOpen(true);
                           }}
-                          className="w-full flex items-center justify-between py-3.5 px-1 text-left transition"
+                          className={`w-full flex items-center justify-between rounded-2xl border px-4 py-3.5 text-left transition active:scale-[0.99] ${
+                            darkMode
+                              ? 'bg-zinc-950/70 border-zinc-800 hover:border-emerald-500/60'
+                              : 'bg-slate-50/80 border-slate-200/80 hover:border-emerald-500/60'
+                          }`}
                         >
                           <span className="font-bold text-sm truncate">{lst.name}</span>
                           <div className="flex items-center gap-2 shrink-0">
-                            <span
-                              className={`text-xs font-semibold px-2.5 py-0.5 rounded-full ${
-                                darkMode ? 'bg-[#282D35] text-[#C4C7C5]' : 'bg-[#EAF1FB] text-[#041E49]'
-                              }`}
-                            >
-                              {remainingCount}
+                            <span className={`text-xs font-medium ${subText}`}>
+                              {remainingCount} {remainingCount === 1 ? 'item' : 'items'}
                             </span>
                             <ChevronRight className={`w-4 h-4 ${subText}`} />
                           </div>
@@ -2781,8 +2588,8 @@ export default function App() {
             </>
           )}
 
-          {activePage === 'shopping' && listDetailOpen && (
-            <section className={`border rounded-[24px] p-5 space-y-4 ${cardBg}`}>
+        {activePage === 'shopping' && listDetailOpen && (
+            <section className={`border rounded-3xl p-5 space-y-4 ${cardBg}`}>
               <div className="flex items-center justify-between gap-2">
                 <div className="flex items-center gap-2 min-w-0">
                   {!shopMode && (
@@ -2794,14 +2601,16 @@ export default function App() {
                         setInCartOpen(false);
                         setConfirmDeleteListId(null);
                       }}
-                      className={`inline-flex items-center gap-1 rounded-full border px-3 py-1.5 text-xs font-semibold shrink-0 ${tonalPillIdle}`}
+                      className={`inline-flex items-center gap-1 rounded-xl border px-2.5 py-1.5 text-xs font-semibold shrink-0 ${
+                        darkMode ? 'border-zinc-800 hover:bg-zinc-800' : 'border-slate-200 hover:bg-slate-100'
+                      }`}
                     >
                       <ChevronLeft className="w-4 h-4" />
                       Back
                     </button>
                   )}
                   <div className="truncate">
-                    <h2 className="font-bold text-base truncate">
+                    <h2 className="font-bold text-base tracking-tight truncate">
                       {activeCustomListObj?.name || 'Shopping List'}
                     </h2>
                     <p className={`text-[11px] ${subText}`}>
@@ -2813,8 +2622,10 @@ export default function App() {
                 <button
                   type="button"
                   onClick={() => setShopMode((s) => !s)}
-                  className={`px-4 py-1.5 rounded-full text-xs font-bold shrink-0 transition ${
-                    shopMode ? 'bg-[#0B57D0] text-white' : tonalPillActive
+                  className={`px-3.5 py-1.5 rounded-full text-xs font-bold shrink-0 transition ${
+                    shopMode
+                      ? 'bg-emerald-700 text-white'
+                      : 'bg-emerald-500/10 text-emerald-700 hover:bg-emerald-500/15'
                   }`}
                 >
                   {shopMode ? 'Done' : 'Shop'}
@@ -2827,7 +2638,11 @@ export default function App() {
                     <button
                       type="button"
                       onClick={() => resetShoppingList(selectedListId)}
-                      className={`inline-flex items-center gap-1 rounded-full border px-3 py-1.5 text-xs font-semibold ${tonalPillIdle}`}
+                      className={`inline-flex items-center gap-1 rounded-xl border px-3 py-1.5 text-xs font-semibold ${
+                        darkMode
+                          ? 'border-zinc-800 hover:bg-zinc-800'
+                          : 'border-slate-200 bg-slate-50 hover:bg-slate-100'
+                      }`}
                     >
                       <RotateCcw className="w-3.5 h-3.5" />
                       Reset
@@ -2837,7 +2652,7 @@ export default function App() {
                       <button
                         type="button"
                         onClick={() => handleDeleteShoppingList(selectedListId)}
-                        className="rounded-full bg-[#B3261E] text-white px-3.5 py-1.5 text-xs font-semibold"
+                        className="rounded-xl bg-rose-600 text-white px-3 py-1.5 text-xs font-semibold"
                       >
                         Confirm Delete
                       </button>
@@ -2845,7 +2660,11 @@ export default function App() {
                       <button
                         type="button"
                         onClick={() => setConfirmDeleteListId(selectedListId)}
-                        className={`inline-flex items-center gap-1 rounded-full border px-3 py-1.5 text-xs font-semibold hover:text-rose-500 ${tonalPillIdle}`}
+                        className={`inline-flex items-center gap-1 rounded-xl border px-3 py-1.5 text-xs font-semibold text-slate-500 hover:text-rose-500 ${
+                          darkMode
+                            ? 'border-zinc-800 hover:bg-zinc-800'
+                            : 'border-slate-200 bg-slate-50 hover:bg-slate-100'
+                        }`}
                       >
                         <Trash2 className="w-3.5 h-3.5" />
                         Delete List
@@ -2868,13 +2687,13 @@ export default function App() {
                       name="itemName"
                       type="text"
                       placeholder={`Add item to ${activeCustomListObj?.name || 'list'}...`}
-                      className={`flex-1 rounded-full px-4 py-2.5 text-sm border focus:outline-none focus:border-[#0B57D0] ${
-                        darkMode ? 'bg-[#111315] border-[#2C3036]' : 'bg-[#F6F8FC] border-[#E1E5EA]'
+                      className={`flex-1 rounded-xl px-3.5 py-2.5 text-sm border focus:outline-none focus:border-emerald-500 ${
+                        darkMode ? 'bg-zinc-950 border-zinc-800' : 'bg-slate-50 border-slate-200'
                       }`}
                     />
                     <button
                       type="submit"
-                      className="bg-[#0B57D0] hover:bg-[#0842A0] text-white text-sm font-semibold px-5 py-2.5 rounded-full shrink-0"
+                      className="bg-emerald-700 hover:bg-emerald-600 text-white text-sm font-semibold px-4 py-2.5 rounded-xl shrink-0"
                     >
                       Add
                     </button>
@@ -2882,14 +2701,18 @@ export default function App() {
                 </>
               )}
 
-              <div className="divide-y divide-[#E1E5EA]/60 dark:divide-[#2C3036]">
+              <div className="space-y-2">
                 {selectedListItems
                   .filter((i) => !i.in_cart)
                   .map((item) => (
                     <div
                       key={item.id}
                       onClick={() => toggleShoppingItemInCart(item)}
-                      className="cursor-pointer flex items-center justify-between py-3 px-1 transition"
+                      className={`cursor-pointer flex items-center justify-between rounded-2xl border px-3.5 py-3 transition active:scale-[0.99] ${
+                        darkMode
+                          ? 'bg-zinc-950/70 border-zinc-800 hover:border-emerald-500/60'
+                          : 'bg-slate-50/70 border-slate-200/80 hover:border-emerald-500/60'
+                      }`}
                     >
                       <span className="text-sm font-semibold">{item.name}</span>
                       {!shopMode && (
@@ -2899,7 +2722,7 @@ export default function App() {
                             e.stopPropagation();
                             deleteShoppingItem(item.id);
                           }}
-                          className="p-1 opacity-50 hover:opacity-100 hover:text-rose-500"
+                          className="p-1 text-slate-400 hover:text-rose-500"
                         >
                           <Trash2 className="w-4 h-4" />
                         </button>
@@ -2911,20 +2734,22 @@ export default function App() {
                   <p className={`text-xs py-2 ${subText}`}>
                     {shopMode
                       ? 'All items picked up! Tap Done when finished.'
-                      : 'Nothing left on this list. Tap Reset above or add new items.'}
+                      : 'Nothing left on this list. Tap Reset above to restore checked items, or add new items above.'}
                   </p>
                 )}
               </div>
 
               {selectedListItems.some((i) => i.in_cart) && (
-                <div className="pt-2 border-t border-[#E1E5EA] dark:border-[#2C3036]">
+                <div className="pt-2 border-t border-slate-100 dark:border-zinc-800">
                   <div className="flex items-center justify-between gap-2 py-1">
                     <button
                       type="button"
                       onClick={() => setInCartOpen((o) => !o)}
                       className={`flex items-center gap-1.5 text-xs font-semibold ${subText}`}
                     >
-                      <span>In Cart ({selectedListItems.filter((i) => i.in_cart).length})</span>
+                      <span>
+                        In Cart ({selectedListItems.filter((i) => i.in_cart).length})
+                      </span>
                       {inCartOpen ? <ChevronUp className="w-4 h-4" /> : <ChevronDown className="w-4 h-4" />}
                     </button>
 
@@ -2951,7 +2776,7 @@ export default function App() {
                             className={`w-full flex items-center justify-between rounded-xl px-3 py-2 text-xs ${subText}`}
                           >
                             <span className="line-through">{item.name}</span>
-                            <span className="text-[#0B57D0] font-semibold">Put back</span>
+                            <span className="text-emerald-600 font-semibold">Put back</span>
                           </button>
                         ))}
                     </div>
@@ -2983,269 +2808,212 @@ export default function App() {
             />
           )}
 
-          {/* ================= BALANCEOS HOME (GMAIL MATERIAL 3) ================= */}
+          {/* ================= BALANCEOS ================= */}
           {activePage === 'balance' && activeTab === 'home' && (
             <>
-              {/* Title & Subtitle */}
-              <div className="pt-0.5 px-0.5">
-                <h1 className="text-[22px] font-bold tracking-tight">BalanceOS</h1>
-                <p className={`text-xs ${subText}`}>
-                  Household Finance •{' '}
-                  {new Date().toLocaleString('en-US', { month: 'long', year: 'numeric' })}
-                </p>
-              </div>
-
-              {/* Gmail Tonal Safe-to-Spend Hero Card */}
-              <div
-                className={`rounded-[24px] p-5 transition ${
-                  darkMode ? 'bg-[#004A77]/55 text-[#E3E3E3]' : 'bg-[#D3E3FD] text-[#041E49]'
-                }`}
-              >
-                <div className="flex items-baseline justify-between gap-2">
+              <div className="rounded-3xl p-5 bg-gradient-to-br from-[#062E24] via-[#0A3D30] to-[#0F513E] text-white shadow-xl shadow-emerald-950/15">
+                <div className="flex justify-between items-start gap-2">
                   <div>
-                    <p className="text-[32px] font-extrabold tracking-tight tabular-nums leading-none">
-                      {formatILS(analytics.safePerDay)}{' '}
-                      <span className="text-xl font-bold">/ day</span>
+                    <p className="text-[11px] font-semibold uppercase tracking-wider text-emerald-200/80">
+                      Monthly Net Balance
                     </p>
-                    <p className="text-xs font-medium mt-1.5 opacity-85 tabular-nums">
-                      Safe-to-Spend • {formatILS(analytics.safeRemaining)} remaining ({analytics.daysLeft}d left)
+                    <p className="text-3xl font-extrabold mt-1 tracking-tight tabular-nums">
+                      {formatILS(analytics.net)}
                     </p>
                   </div>
-                  <button
-                    type="button"
-                    onClick={() => setActiveTab('insights')}
-                    className={`p-2 rounded-full transition ${
-                      darkMode ? 'bg-white/10 hover:bg-white/20' : 'bg-white/70 hover:bg-white'
-                    }`}
-                    title="View Insights & Charts"
-                  >
-                    <BarChart3 className="w-4 h-4" />
-                  </button>
+                  <div className="bg-white/10 backdrop-blur-md border border-white/15 rounded-2xl px-3.5 py-2 text-right">
+                    <p className="text-[10px] font-semibold uppercase tracking-wide text-emerald-200">
+                      Safe-to-Spend
+                    </p>
+                    <p className="text-base font-extrabold tabular-nums">
+                      {formatILS(analytics.safePerDay)}
+                      <span className="text-xs font-normal opacity-80">/day</span>
+                    </p>
+                    <p className="text-[10px] text-emerald-100/75">{analytics.daysLeft} days left</p>
+                  </div>
                 </div>
 
-                <div className="flex items-center gap-2 overflow-x-auto no-scrollbar mt-4">
-                  <span
-                    className={`shrink-0 inline-flex items-center gap-1.5 text-[11px] font-semibold px-3 py-1.5 rounded-xl tabular-nums ${
-                      darkMode ? 'bg-[#111315]/65 text-[#E3E3E3]' : 'bg-white/85 text-[#1F1F1F]'
-                    }`}
-                  >
-                    <span className="w-2 h-2 rounded-full bg-[#1E8E3E]" />
-                    Income: +{formatILS(analytics.income)}
-                  </span>
-
-                  <span
-                    className={`shrink-0 inline-flex items-center gap-1.5 text-[11px] font-semibold px-3 py-1.5 rounded-xl tabular-nums ${
-                      darkMode ? 'bg-[#111315]/65 text-[#E3E3E3]' : 'bg-white/85 text-[#1F1F1F]'
-                    }`}
-                  >
-                    <span className="w-2 h-2 rounded-full bg-[#5F6368]" />
-                    Expenses: {formatILS(analytics.expense)}
-                  </span>
-
-                  <button
-                    type="button"
-                    onClick={() => setActivePage('maaser')}
-                    className={`shrink-0 inline-flex items-center gap-1.5 text-[11px] font-semibold px-3 py-1.5 rounded-xl tabular-nums ${
-                      darkMode ? 'bg-[#111315]/65 text-[#E3E3E3]' : 'bg-white/85 text-[#1F1F1F]'
-                    }`}
-                  >
-                    <span className="w-2 h-2 rounded-full bg-[#E37400]" />
-                    Ma&apos;aser Due: {formatILS(maaserStats.remainingToGive)}
-                  </button>
+                <div className="grid grid-cols-2 gap-3 mt-5 pt-3.5 border-t border-white/15 text-xs font-semibold">
+                  <div className="flex items-center gap-1.5 text-emerald-200">
+                    <TrendingUp className="w-4 h-4 text-emerald-400" />
+                    <span>Income: {formatILS(analytics.income)}</span>
+                  </div>
+                  <div className="flex items-center gap-1.5 justify-end text-slate-200">
+                    <TrendingDown className="w-4 h-4 text-slate-300" />
+                    <span>Spent: {formatILS(analytics.expense)}</span>
+                  </div>
                 </div>
               </div>
 
-              {/* Horizontal Material Filter Chips */}
-              <div className="flex items-center gap-2 overflow-x-auto no-scrollbar py-0.5">
-                {[
-                  { id: 'all', label: 'All' },
-                  { id: 'essential', label: 'Essential' },
-                  { id: 'flexible', label: 'Flexible' },
-                  { id: 'bills', label: `Bills (${analytics.dueCount})` },
-                  { id: 'maaser_jump', label: "Ma'aser" },
-                  { id: 'shopping_jump', label: 'Shopping' },
-                ].map((chip) => {
-                  const isActive = homeFilter === chip.id;
-                  return (
+              <section className={`border rounded-3xl p-5 space-y-3 ${cardBg}`}>
+                <div className="flex justify-between items-center gap-2">
+                  <h2 className="font-bold text-[15px] tracking-tight">Spending by Category</h2>
+                  <div className="flex items-center gap-3">
                     <button
-                      key={chip.id}
                       type="button"
-                      onClick={() => {
-                        if (chip.id === 'maaser_jump') {
-                          setActivePage('maaser');
-                          return;
-                        }
-                        if (chip.id === 'shopping_jump') {
-                          setActivePage('shopping');
-                          return;
-                        }
-                        setHomeFilter(chip.id);
-                      }}
-                      className={`shrink-0 px-4 py-1.5 rounded-full text-xs font-semibold border transition ${
-                        isActive ? tonalPillActive : tonalPillIdle
-                      }`}
+                      onClick={openCategoryManager}
+                      className="text-xs font-semibold text-slate-600 dark:text-zinc-300 hover:text-emerald-600 flex items-center gap-1"
                     >
-                      {chip.label}
+                      <Pencil className="w-3 h-3" /> Edit
                     </button>
-                  );
-                })}
-              </div>
-
-              {/* Recurring Bills Section (Visible on All or Bills filter) */}
-              {(homeFilter === 'all' || homeFilter === 'bills') && (
-                <section className="space-y-2">
-                  <div className="flex justify-between items-center px-1">
-                    <span className={`text-[11px] font-bold uppercase tracking-wider ${subText}`}>
-                      Recurring Bills ({analytics.dueCount} due)
-                    </span>
                     <button
                       type="button"
-                      onClick={() => setShowBillModal(true)}
-                      className="text-xs font-semibold text-[#0B57D0] hover:underline"
+                      onClick={() => setActiveTab('insights')}
+                      className="text-xs font-semibold text-emerald-700 hover:underline flex items-center gap-0.5"
                     >
-                      + Add Bill
+                      Graphs <ArrowUpRight className="w-3.5 h-3.5" />
                     </button>
                   </div>
+                </div>
 
-                  <div className="flex gap-2.5 overflow-x-auto no-scrollbar pb-1">
-                    {bills.map((b) => {
-                      const paid = b.last_paid_month === currentMonthKey();
-                      const effectiveDueDay = getClampedBillDueDay(b.due_day);
-                      return (
-                        <div
-                          key={b.id}
-                          className={`min-w-[148px] shrink-0 p-3 rounded-2xl border transition ${
-                            paid
-                              ? cardBg
-                              : darkMode
-                              ? 'bg-[#1B1E22] border-[#004A77]'
-                              : 'bg-white border-[#A8C7FA]'
-                          }`}
-                        >
-                          <div className="flex items-center justify-between gap-1">
-                            <button
-                              type="button"
-                              disabled={Boolean(togglingBillIds[b.id])}
-                              onClick={() => toggleBillPaid(b)}
-                              className={`inline-flex items-center gap-1 text-[10px] font-bold px-2 py-0.5 rounded-full disabled:opacity-50 ${
-                                paid
-                                  ? darkMode
-                                    ? 'bg-emerald-500/20 text-emerald-300'
-                                    : 'bg-[#CEEAD6] text-[#0D652D]'
-                                  : darkMode
-                                  ? 'bg-[#004A77] text-[#C2E7FF]'
-                                  : 'bg-[#D3E3FD] text-[#041E49]'
-                              }`}
-                            >
-                              {paid ? (
-                                <>
-                                  <CheckCircle2 className="w-3 h-3" /> Paid
-                                </>
-                              ) : (
-                                <>
-                                  <Clock className="w-3 h-3" /> Due {effectiveDueDay}
-                                </>
-                              )}
-                            </button>
-                            <button
-                              type="button"
-                              disabled={Boolean(deletingBillIds[b.id])}
-                              onClick={() => handleDeleteBill(b.id)}
-                              className="opacity-40 hover:opacity-100 hover:text-rose-500 p-0.5"
-                              title="Delete bill"
-                            >
-                              <Trash2 className="w-3.5 h-3.5" />
-                            </button>
-                          </div>
-                          <p
+                {analytics.catStats.length === 0 ? (
+                  <p className={`text-xs ${subText}`}>
+                    {loadingData ? 'Loading categories...' : 'No categories yet.'}
+                  </p>
+                ) : (
+                  <div className="divide-y divide-slate-100 dark:divide-zinc-800">
+                    {analytics.catStats.map((cat) => (
+                      <div
+                        key={cat.id}
+                        onClick={openCategoryManager}
+                        className="py-2.5 flex items-center justify-between text-[13px] cursor-pointer group"
+                      >
+                        <span className="font-semibold group-hover:text-emerald-700 transition">
+                          {cat.name}
+                        </span>
+                        <span className="font-bold tabular-nums text-emerald-800 dark:text-emerald-400">
+                          {formatILS(cat.curSpent)}
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </section>
+
+              <section className="space-y-2.5">
+                <div className="flex justify-between items-center px-0.5">
+                  <h2 className="font-bold text-[15px] tracking-tight">
+                    Fixed Recurring Bills ({analytics.dueCount} due)
+                  </h2>
+                  <button
+                    type="button"
+                    onClick={() => setShowBillModal(true)}
+                    className="text-xs font-semibold text-emerald-700 hover:underline"
+                  >
+                    + Add Bill
+                  </button>
+                </div>
+
+                <div className="flex gap-3 overflow-x-auto no-scrollbar pb-1">
+                  {bills.map((b) => {
+                    const paid = b.last_paid_month === currentMonthKey();
+                    const effectiveDueDay = getClampedBillDueDay(b.due_day);
+                    return (
+                      <div
+                        key={b.id}
+                        className={`min-w-[152px] shrink-0 p-3.5 rounded-2xl border transition ${
+                          paid
+                            ? cardBg
+                            : darkMode
+                            ? 'bg-zinc-900 border-emerald-500/40'
+                            : 'bg-white border-emerald-700/35 shadow-xs'
+                        }`}
+                      >
+                        <div className="flex items-center justify-between gap-1">
+                          <button
+                            type="button"
+                            disabled={Boolean(togglingBillIds[b.id])}
                             onClick={() => toggleBillPaid(b)}
-                            className={`cursor-pointer font-semibold text-xs truncate mt-2 ${
-                              paid ? 'line-through opacity-60' : ''
+                            className={`inline-flex items-center gap-1 text-[11px] font-semibold px-2 py-0.5 rounded-full border disabled:opacity-50 ${
+                              paid
+                                ? 'bg-emerald-500/15 text-emerald-700 border-emerald-500/30'
+                                : 'bg-slate-100 dark:bg-zinc-800 text-slate-700 dark:text-zinc-300 border-slate-200 dark:border-zinc-700'
                             }`}
                           >
-                            {b.title}
-                          </p>
-                          <p className="font-bold text-sm tabular-nums mt-0.5">
-                            {formatILS(b.amount)}
-                          </p>
+                            {paid ? (
+                              <>
+                                <CheckCircle2 className="w-3 h-3" /> Paid
+                              </>
+                            ) : (
+                              <>
+                                <Clock className="w-3 h-3" /> Due {effectiveDueDay}
+                              </>
+                            )}
+                          </button>
+                          <button
+                            type="button"
+                            disabled={Boolean(deletingBillIds[b.id])}
+                            onClick={() => handleDeleteBill(b.id)}
+                            className="text-slate-400 hover:text-rose-500 p-0.5 disabled:opacity-30"
+                            title="Delete bill"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </button>
                         </div>
-                      );
-                    })}
-                  </div>
-                </section>
-              )}
-
-              {/* Gmail Inbox-Style Transactions Feed */}
-              {homeFilter !== 'bills' && (
-                <section className="space-y-1.5">
-                  <div className="flex items-center justify-between px-1">
-                    <span className={`text-[11px] font-bold uppercase tracking-wider ${subText}`}>
-                      {homeFilter === 'all' ? 'Recent Activity' : `${homeFilter} Activity`}
-                    </span>
-                    <div className="flex items-center gap-3">
-                      <button
-                        type="button"
-                        onClick={openCategoryManager}
-                        className="text-xs font-semibold text-[#0B57D0] hover:underline"
-                      >
-                        Categories
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => setShowFullTxModal(true)}
-                        className="text-xs font-semibold text-[#0B57D0] hover:underline"
-                      >
-                        View All ({transactions.length})
-                      </button>
-                    </div>
-                  </div>
-
-                  <div className={`border rounded-[24px] p-2 ${cardBg}`}>
-                    {visibleHomeTransactions.length === 0 ? (
-                      <p className={`text-xs text-center py-8 ${subText}`}>
-                        {loadingData
-                          ? 'Loading activity...'
-                          : 'No transactions match this view. Tap + Add Entry below.'}
-                      </p>
-                    ) : (
-                      <div className="divide-y divide-[#E1E5EA]/60 dark:divide-[#2C3036]">
-                        {visibleHomeTransactions.map(renderTransactionRow)}
+                        <p
+                          onClick={() => toggleBillPaid(b)}
+                          className={`cursor-pointer font-semibold text-sm truncate mt-2.5 ${
+                            paid ? 'line-through opacity-60' : ''
+                          }`}
+                        >
+                          {b.title}
+                        </p>
+                        <p className="font-extrabold text-base tabular-nums mt-0.5">
+                          {formatILS(b.amount)}
+                        </p>
                       </div>
-                    )}
-                  </div>
-                </section>
-              )}
+                    );
+                  })}
+
+                  <button
+                    type="button"
+                    onClick={() => setShowBillModal(true)}
+                    className={`min-w-[120px] shrink-0 p-3.5 rounded-2xl border border-dashed flex flex-col items-center justify-center gap-1 text-xs font-semibold transition ${
+                      darkMode
+                        ? 'border-zinc-700 text-zinc-400 hover:border-emerald-500'
+                        : 'border-slate-300 text-slate-500 bg-white/60 hover:border-emerald-500 hover:text-emerald-700'
+                    }`}
+                  >
+                    <Plus className="w-5 h-5" />
+                    <span>Add Bill</span>
+                  </button>
+                </div>
+              </section>
+
+              <section className={`border rounded-3xl p-5 space-y-3 ${cardBg}`}>
+                <div className="flex items-center justify-between gap-2">
+                  <h2 className="font-bold text-[15px] tracking-tight">Recent Transactions</h2>
+                  <button
+                    type="button"
+                    onClick={() => setShowFullTxModal(true)}
+                    className="text-xs font-semibold text-emerald-700 hover:underline bg-emerald-500/10 px-3 py-1.5 rounded-full flex items-center gap-1 transition shrink-0"
+                  >
+                    <Calendar className="w-3.5 h-3.5" />
+                    Full Transactions
+                  </button>
+                </div>
+
+                {transactions.length === 0 ? (
+                  <p className={`text-xs ${subText}`}>
+                    Tap the emerald + button below to log income or expense in ₪.
+                  </p>
+                ) : (
+                  <div className="space-y-2.5">{transactions.slice(0, 5).map(renderTransactionRow)}</div>
+                )}
+              </section>
             </>
           )}
 
           {/* ================= BALANCEOS INSIGHTS & GRAPHS ================= */}
           {activePage === 'balance' && activeTab === 'insights' && (
             <>
-              <div className="flex items-center justify-between pt-1">
-                <div>
-                  <h1 className="text-[22px] font-bold tracking-tight">Insights</h1>
-                  <p className={`text-xs ${subText}`}>6-month trends &amp; savings simulator</p>
-                </div>
-                <button
-                  type="button"
-                  onClick={() => setActiveTab('home')}
-                  className={`inline-flex items-center gap-1 rounded-full border px-3.5 py-1.5 text-xs font-semibold ${tonalPillIdle}`}
-                >
-                  <ChevronLeft className="w-3.5 h-3.5" /> Ledger
-                </button>
-              </div>
-
-              <section className={`border rounded-[24px] p-5 space-y-3 ${cardBg}`}>
+              <section className={`border rounded-3xl p-5 space-y-3 ${cardBg}`}>
                 <div className="flex justify-between items-center">
                   <div>
                     <h2 className="font-bold text-[15px]">Income vs. Outcome</h2>
                     <p className={`text-[11px] ${subText}`}>Last 6 months</p>
                   </div>
-                  <span
-                    className={`text-xs font-bold px-3 py-1 rounded-full ${
-                      darkMode ? 'bg-[#004A77] text-[#C2E7FF]' : 'bg-[#D3E3FD] text-[#041E49]'
-                    }`}
-                  >
+                  <span className="text-xs font-bold px-2.5 py-1 rounded-full bg-emerald-500/15 text-emerald-700">
                     Savings: {analytics.savingsRate}%
                   </span>
                 </div>
@@ -3261,12 +3029,12 @@ export default function App() {
                       <div key={m.key} className="flex flex-col items-center gap-1.5 h-full justify-end">
                         <div className="flex items-end gap-1 h-28 w-full justify-center">
                           <div
-                            className="w-2.5 bg-[#0B57D0] rounded-t-md transition-all"
+                            className="w-2.5 bg-emerald-600 rounded-t-md transition-all"
                             style={{ height: `${incH}%` }}
                             title={`Income: ${formatILS(m.income)}`}
                           />
                           <div
-                            className="w-2.5 bg-[#747775] rounded-t-md transition-all"
+                            className="w-2.5 bg-slate-600 dark:bg-zinc-400 rounded-t-md transition-all"
                             style={{ height: `${expH}%` }}
                             title={`Spent: ${formatILS(m.expense)}`}
                           />
@@ -3278,25 +3046,25 @@ export default function App() {
                 </div>
                 <div className={`flex justify-center gap-5 text-xs font-medium ${subText}`}>
                   <span className="flex items-center gap-1.5">
-                    <span className="w-2.5 h-2.5 rounded-full bg-[#0B57D0]" /> Income
+                    <span className="w-2.5 h-2.5 rounded-full bg-emerald-600" /> Income
                   </span>
                   <span className="flex items-center gap-1.5">
-                    <span className="w-2.5 h-2.5 rounded-full bg-[#747775]" /> Spent
+                    <span className="w-2.5 h-2.5 rounded-full bg-slate-600 dark:bg-zinc-400" /> Spent
                   </span>
                 </div>
               </section>
 
-              <section className={`border rounded-[24px] p-5 space-y-3 ${cardBg}`}>
+              <section className={`border rounded-3xl p-5 space-y-3 ${cardBg}`}>
                 <div className="flex items-center justify-between gap-2">
                   <div>
-                    <h2 className="font-bold text-[15px]">Category Trend</h2>
+                    <h2 className="font-bold text-[15px]">Category / Bill Trend</h2>
                     <p className={`text-[11px] ${subText}`}>6-month comparison</p>
                   </div>
                   <select
                     value={selectedTrendCatId}
                     onChange={(e) => setSelectedTrendCatId(e.target.value)}
-                    className={`rounded-full px-3 py-1.5 text-xs font-semibold border ${
-                      darkMode ? 'bg-[#111315] border-[#2C3036]' : 'bg-[#F6F8FC] border-[#E1E5EA]'
+                    className={`rounded-xl px-2.5 py-1.5 text-xs font-semibold border ${
+                      darkMode ? 'bg-zinc-950 border-zinc-800' : 'bg-slate-50 border-slate-200'
                     }`}
                   >
                     {categories.map((c) => (
@@ -3317,7 +3085,7 @@ export default function App() {
                           {m.catExpense > 0 ? formatILS(m.catExpense) : '₪0'}
                         </span>
                         <div
-                          className="w-full max-w-[28px] bg-[#0B57D0] rounded-t-lg transition-all"
+                          className="w-full max-w-[28px] bg-emerald-700 rounded-t-lg transition-all"
                           style={{ height: `${barH}%` }}
                         />
                         <span className={`text-[10px] font-semibold ${subText}`}>{m.label}</span>
@@ -3327,7 +3095,7 @@ export default function App() {
                 </div>
               </section>
 
-              <section className={`border rounded-[24px] p-5 space-y-3 ${cardBg}`}>
+              <section className={`border rounded-3xl p-5 space-y-3 ${cardBg}`}>
                 <h2 className="font-bold text-[15px]">Higher Than 3-Month Avg</h2>
                 {analytics.spendMoreOn.length === 0 ? (
                   <p className={`text-xs ${subText}`}>
@@ -3337,10 +3105,10 @@ export default function App() {
                   analytics.spendMoreOn.map((c) => (
                     <div
                       key={c.id}
-                      className="flex justify-between items-center text-xs py-1.5 border-b last:border-b-0 border-[#E1E5EA] dark:border-[#2C3036]"
+                      className="flex justify-between items-center text-xs py-1.5 border-b last:border-b-0 border-slate-100 dark:border-zinc-800"
                     >
                       <span className="font-semibold">{c.name}</span>
-                      <span className="font-bold tabular-nums text-[#0B57D0]">
+                      <span className="font-bold tabular-nums text-emerald-800 dark:text-emerald-400">
                         +{c.driftPct}% ({formatILS(c.curSpent)} vs {formatILS(c.priorAvg)} avg)
                       </span>
                     </div>
@@ -3348,9 +3116,9 @@ export default function App() {
                 )}
               </section>
 
-              <section className={`border rounded-[24px] p-5 space-y-3.5 ${cardBg}`}>
+              <section className={`border rounded-3xl p-5 space-y-3.5 ${cardBg}`}>
                 <div className="flex items-center gap-1.5">
-                  <Sparkles className="w-4 h-4 text-[#0B57D0]" />
+                  <Sparkles className="w-4 h-4 text-emerald-700" />
                   <h2 className="font-bold text-[15px]">Savings Simulator</h2>
                 </div>
                 <div className="space-y-3.5">
@@ -3364,7 +3132,7 @@ export default function App() {
                           <span className="font-semibold">
                             {cat.name} (-{pct}%)
                           </span>
-                          <span className="text-[#0B57D0] font-bold tabular-nums">
+                          <span className="text-emerald-700 font-bold tabular-nums">
                             +{formatILS(saved)}/mo
                           </span>
                         </div>
@@ -3377,21 +3145,17 @@ export default function App() {
                           onChange={(e) =>
                             setCutSliders((prev) => ({ ...prev, [cat.id]: Number(e.target.value) }))
                           }
-                          className="w-full accent-[#0B57D0]"
+                          className="w-full accent-emerald-700"
                         />
                       </div>
                     );
                   })}
                 </div>
 
-                <div
-                  className={`rounded-2xl p-3.5 flex justify-between items-center ${
-                    darkMode ? 'bg-[#004A77]/50' : 'bg-[#D3E3FD]'
-                  }`}
-                >
+                <div className="rounded-2xl bg-emerald-500/10 border border-emerald-500/25 p-3.5 flex justify-between items-center">
                   <span className="text-xs font-semibold">Projected Extra Savings</span>
                   <div className="text-right tabular-nums">
-                    <p className="text-sm font-extrabold">
+                    <p className="text-sm font-extrabold text-emerald-700">
                       {formatILS(simulatedMonthlySavings)} / mo
                     </p>
                     <p className={`text-[11px] ${subText}`}>
@@ -3404,54 +3168,51 @@ export default function App() {
           )}
         </main>
 
-        {/* Gmail Signature Floating Action Button (+ Add Entry) */}
-        {activePage === 'balance' && (
+       {/* Global Floating AI Bot Widget (Hidden on Vault Page) */}
+        {activePage !== 'vault' && (
           <button
             type="button"
-            onClick={() => {
-              setScanError('');
-              setShowAddModal(true);
-            }}
+            onClick={() => setShowFloatingAi((v) => !v)}
             style={{
-              bottom: 'calc(5.25rem + env(safe-area-inset-bottom))',
+              bottom: activePage === 'balance' ? '6rem' : '1.5rem',
+              right: '1.25rem',
             }}
-            className={`fixed right-5 z-30 h-14 px-5 rounded-2xl font-semibold text-sm shadow-lg flex items-center gap-2 transition active:scale-95 ${
-              darkMode
-                ? 'bg-[#004A77] text-[#C2E7FF] hover:bg-[#005C94]'
-                : 'bg-[#C2E7FF] text-[#001D35] hover:bg-[#B2DDFD]'
-            }`}
-            title="Add Entry or Scan Receipt"
+            className="fixed z-40 w-12 h-12 rounded-full bg-emerald-700 hover:bg-emerald-600 text-white shadow-xl flex items-center justify-center transition active:scale-95"
+            title="AI Assistant"
           >
-            <Plus className="w-5 h-5" />
-            <span>Add Entry</span>
+            <Sparkles className="w-5 h-5" />
           </button>
         )}
 
-        {/* Global Floating AI Chat Drawer (Triggered from Search Bar Mic/AI or Button) */}
         {showFloatingAi && activePage !== 'vault' && (
           <div
             style={{
-              bottom: 'calc(5.25rem + env(safe-area-inset-bottom))',
+              bottom: activePage === 'balance' ? '10rem' : '5rem',
             }}
-            className={`fixed right-4 left-4 sm:left-auto sm:right-5 sm:w-96 z-40 rounded-[28px] border p-4 shadow-2xl flex flex-col max-h-[68dvh] ${cardBg}`}
+            className={`fixed right-4 left-4 sm:left-auto sm:right-5 sm:w-96 z-40 rounded-3xl border p-4 shadow-2xl flex flex-col max-h-[68dvh] ${cardBg}`}
           >
-            <div className="flex items-center justify-between pb-2.5 border-b border-[#E1E5EA] dark:border-[#2C3036] shrink-0">
+            <div
+              className={`flex items-center justify-between pb-2.5 border-b shrink-0 ${
+                darkMode ? 'border-zinc-800' : 'border-slate-100'
+              }`}
+            >
               <div className="flex items-center gap-2">
-                <Sparkles className="w-4 h-4 text-[#0B57D0]" />
-                <span className="font-bold text-xs">BalanceOS AI Assistant</span>
+                <Sparkles className="w-4 h-4 text-emerald-700" />
+                <span className="font-bold text-xs">AI Assistant</span>
               </div>
               <div className="flex items-center gap-2">
                 {isListening && (
-                  <span className="text-[10px] font-bold text-[#0B57D0] animate-pulse">
+                  <span className="text-[10px] font-bold text-emerald-700 animate-pulse">
                     Listening...
                   </span>
                 )}
                 <button
                   type="button"
                   onClick={() => setVoiceLang((l) => (l === 'he-IL' ? 'en-US' : 'he-IL'))}
-                  className={`px-2.5 py-0.5 rounded-full text-[10px] font-bold border ${
-                    darkMode ? 'border-[#2C3036] bg-[#111315]' : 'border-[#E1E5EA] bg-[#F6F8FC]'
+                  className={`px-2 py-0.5 rounded-lg text-[10px] font-bold border ${
+                    darkMode ? 'border-zinc-800 bg-zinc-950' : 'border-slate-200 bg-slate-50'
                   }`}
+                  title="Switch voice language"
                 >
                   {voiceLang === 'he-IL' ? 'עב' : 'EN'}
                 </button>
@@ -3465,12 +3226,12 @@ export default function App() {
               {messages.map((m, idx) => (
                 <div
                   key={idx}
-                  className={`max-w-[85%] rounded-2xl px-3.5 py-2 text-xs leading-relaxed whitespace-pre-line ${
+                  className={`max-w-[85%] rounded-2xl px-3 py-2 text-xs leading-relaxed whitespace-pre-line ${
                     m.role === 'user'
-                      ? 'bg-[#0B57D0] text-white font-medium ml-auto'
+                      ? 'bg-emerald-700 text-white font-medium ml-auto'
                       : darkMode
-                      ? 'bg-[#282D35] text-[#E3E3E3]'
-                      : 'bg-[#EAF1FB] text-[#1F1F1F]'
+                      ? 'bg-zinc-800 text-zinc-100'
+                      : 'bg-slate-100 text-slate-800'
                   }`}
                 >
                   {m.text}
@@ -3497,8 +3258,8 @@ export default function App() {
                 type="button"
                 onClick={() => chatImageInputRef.current?.click()}
                 disabled={chatLoading}
-                className={`p-2.5 rounded-full border shrink-0 ${
-                  darkMode ? 'bg-[#111315] border-[#2C3036]' : 'bg-[#F6F8FC] border-[#E1E5EA]'
+                className={`p-2 rounded-xl border shrink-0 ${
+                  darkMode ? 'bg-zinc-950 border-zinc-800' : 'bg-slate-50 border-slate-200'
                 }`}
                 title="Scan receipt"
               >
@@ -3507,12 +3268,12 @@ export default function App() {
               <button
                 type="button"
                 onClick={toggleVoiceInput}
-                className={`p-2.5 rounded-full border shrink-0 ${
+                className={`p-2 rounded-xl border shrink-0 ${
                   isListening
-                    ? 'bg-[#0B57D0] text-white border-[#0B57D0] animate-pulse'
+                    ? 'bg-emerald-700 text-white border-emerald-700 animate-pulse'
                     : darkMode
-                    ? 'bg-[#111315] border-[#2C3036]'
-                    : 'bg-[#F6F8FC] border-[#E1E5EA]'
+                    ? 'bg-zinc-950 border-zinc-800'
+                    : 'bg-slate-50 border-slate-200'
                 }`}
                 title={isListening ? 'Stop recording' : 'Voice input'}
               >
@@ -3523,13 +3284,13 @@ export default function App() {
                 placeholder={isListening ? 'Speak now...' : 'Ask or command...'}
                 value={chatInput}
                 onChange={(e) => setChatInput(e.target.value)}
-                className={`flex-1 min-w-0 rounded-full px-3.5 py-2 text-xs border focus:outline-none focus:border-[#0B57D0] ${
-                  darkMode ? 'bg-[#111315] border-[#2C3036]' : 'bg-[#F6F8FC] border-[#E1E5EA]'
+                className={`flex-1 min-w-0 rounded-xl px-3 py-2 text-xs border focus:outline-none focus:border-emerald-500 ${
+                  darkMode ? 'bg-zinc-950 border-zinc-800' : 'bg-slate-50 border-slate-200'
                 }`}
               />
               <button
                 type="submit"
-                className="bg-[#0B57D0] hover:bg-[#0842A0] text-white p-2.5 rounded-full shrink-0"
+                className="bg-emerald-700 hover:bg-emerald-600 text-white p-2 rounded-xl shrink-0"
                 title="Send"
               >
                 <Send className="w-4 h-4" />
@@ -3538,60 +3299,56 @@ export default function App() {
           </div>
         )}
 
-        {/* Gmail Material 3 5-Tab Bottom Navigation Bar */}
-        <nav
-          className={`fixed bottom-0 w-full max-w-md border-t px-2 pt-2 pb-[calc(0.5rem+env(safe-area-inset-bottom))] grid grid-cols-5 items-center backdrop-blur-md z-30 ${
-            darkMode ? 'bg-[#1B1E22]/95 border-[#2C3036]' : 'bg-[#F0F4F9]/95 border-[#E1E5EA]'
-          }`}
-        >
-          {[
-            { id: 'balance', label: 'Balance', Icon: Home },
-            { id: 'maaser', label: "Ma'aser", Icon: Heart },
-            { id: 'shopping', label: 'Shopping', Icon: ShoppingCart },
-            { id: 'recipes', label: 'Recipes', Icon: ChefHat },
-            { id: 'vault', label: 'Vault', Icon: Lock },
-          ].map(({ id, label, Icon }) => {
-            const active = activePage === id;
-            return (
-              <button
-                key={id}
-                type="button"
-                onClick={() => {
-                  if (id === 'balance' && activePage === 'balance') {
-                    setActiveTab((t) => (t === 'home' ? 'insights' : 'home'));
-                  } else {
-                    setActivePage(id);
-                    if (id === 'balance') setActiveTab('home');
-                  }
-                }}
-                className="flex flex-col items-center justify-center gap-1 text-[11px] font-semibold"
-              >
-                <div
-                  className={`px-4 py-1 rounded-full transition ${
-                    active
-                      ? darkMode
-                        ? 'bg-[#004A77] text-[#C2E7FF]'
-                        : 'bg-[#D3E3FD] text-[#041E49]'
-                      : subText
-                  }`}
-                >
-                  <Icon className="w-4 h-4" />
-                </div>
-                <span className={active ? (darkMode ? 'text-[#E3E3E3]' : 'text-[#1F1F1F]') : subText}>
-                  {label}
-                </span>
-              </button>
-            );
-          })}
-        </nav>
+        {/* Symmetrical 3-Item Bottom Bar on BalanceOS: Home | + | Insights */}
+        {activePage === 'balance' && (
+          <nav
+            className={`fixed bottom-0 w-full max-w-md border-t px-6 pt-2 pb-[calc(0.5rem+env(safe-area-inset-bottom))] grid grid-cols-3 items-center backdrop-blur-md ${
+              darkMode ? 'bg-zinc-950/95 border-zinc-800' : 'bg-white/95 border-slate-200/90'
+            }`}
+          >
+            <button
+              type="button"
+              onClick={() => setActiveTab('home')}
+              className={`flex flex-col items-center justify-center gap-0.5 text-[11px] font-semibold ${
+                activeTab === 'home' ? 'text-emerald-700' : subText
+              }`}
+            >
+              <Home className="w-5 h-5" />
+              <span>Home</span>
+            </button>
 
-        {/* Approved Devices Modal */}
+            <button
+              type="button"
+              onClick={() => {
+                setScanError('');
+                setShowAddModal(true);
+              }}
+              className="mx-auto bg-emerald-700 hover:bg-emerald-600 text-white p-3.5 rounded-2xl shadow-lg shadow-emerald-900/25 -mt-6 transition active:scale-95"
+              title="Log transaction or scan receipt"
+            >
+              <Plus className="w-6 h-6" />
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setActiveTab('insights')}
+              className={`flex flex-col items-center justify-center gap-0.5 text-[11px] font-semibold ${
+                activeTab === 'insights' ? 'text-emerald-700' : subText
+              }`}
+            >
+              <BarChart3 className="w-5 h-5" />
+              <span>Insights</span>
+            </button>
+          </nav>
+        )}
+
+        {/* Approved Devices Modal (Max 3 Hardware Passkeys) */}
         {showDevicesModal && (
-          <div className="fixed inset-0 bg-black/50 backdrop-blur-xs z-50 flex items-end sm:items-center justify-center p-4 pb-[calc(1rem+env(safe-area-inset-bottom))]">
-            <div className={`w-full max-w-sm rounded-[28px] p-5 border space-y-3.5 ${cardBg}`}>
+          <div className="fixed inset-0 bg-slate-950/60 backdrop-blur-xs z-50 flex items-end sm:items-center justify-center p-4 pb-[calc(1rem+env(safe-area-inset-bottom))]">
+            <div className={`w-full max-w-sm rounded-3xl p-5 border space-y-3.5 ${cardBg}`}>
               <div className="flex justify-between items-center">
                 <div className="flex items-center gap-2">
-                  <KeyRound className="w-4 h-4 text-[#0B57D0]" />
+                  <KeyRound className="w-4 h-4 text-emerald-700" />
                   <h3 className="font-bold text-sm">Approved Devices ({registeredDevices.length}/3)</h3>
                 </div>
                 <button type="button" onClick={() => setShowDevicesModal(false)}>
@@ -3604,11 +3361,7 @@ export default function App() {
               </p>
 
               {deviceStatusMsg && (
-                <p
-                  className={`text-[11px] p-2.5 rounded-2xl ${
-                    darkMode ? 'bg-[#004A77] text-[#C2E7FF]' : 'bg-[#D3E3FD] text-[#041E49]'
-                  }`}
-                >
+                <p className="text-[11px] text-emerald-700 bg-emerald-500/10 border border-emerald-500/25 p-2.5 rounded-xl">
                   {deviceStatusMsg}
                 </p>
               )}
@@ -3620,15 +3373,15 @@ export default function App() {
                   registeredDevices.map((d) => (
                     <div
                       key={d.id}
-                      className={`flex items-center justify-between rounded-2xl px-3.5 py-2.5 text-xs border ${
-                        darkMode ? 'bg-[#111315] border-[#2C3036]' : 'bg-[#F6F8FC] border-[#E1E5EA]'
+                      className={`flex items-center justify-between rounded-2xl px-3 py-2.5 text-xs border ${
+                        darkMode ? 'bg-zinc-950 border-zinc-800' : 'bg-slate-50 border-slate-200/80'
                       }`}
                     >
                       <span className="font-semibold truncate">{d.name || 'Registered Device'}</span>
                       <button
                         type="button"
                         onClick={() => handleRemoveDevicePasskey(d.id)}
-                        className="p-1 opacity-50 hover:opacity-100 hover:text-rose-500"
+                        className="p-1 text-slate-400 hover:text-rose-500"
                         title="Remove device"
                       >
                         <Trash2 className="w-3.5 h-3.5" />
@@ -3645,16 +3398,16 @@ export default function App() {
                     placeholder="Device name (e.g. Levi's PC)"
                     value={newDeviceName}
                     onChange={(e) => setNewDeviceName(e.target.value)}
-                    className={`flex-1 rounded-full px-3.5 py-2 text-xs border ${
-                      darkMode ? 'bg-[#111315] border-[#2C3036]' : 'bg-[#F6F8FC] border-[#E1E5EA]'
+                    className={`flex-1 rounded-xl px-3 py-2 text-xs border ${
+                      darkMode ? 'bg-zinc-950 border-zinc-800' : 'bg-slate-50 border-slate-200'
                     }`}
                   />
                   <button
                     type="submit"
                     disabled={enrollingDevice}
-                    className="bg-[#0B57D0] text-white text-xs font-semibold px-3.5 py-2 rounded-full shrink-0 disabled:opacity-50"
+                    className="bg-emerald-700 hover:bg-emerald-600 text-white text-xs font-semibold px-3 py-2 rounded-xl shrink-0 disabled:opacity-50"
                   >
-                    {enrollingDevice ? 'Adding...' : 'Register'}
+                    {enrollingDevice ? 'Adding...' : 'Register This Device'}
                   </button>
                 </form>
               )}
@@ -3664,14 +3417,14 @@ export default function App() {
 
         {/* Full מעשרות Given Modal */}
         {showFullMaaserModal && (
-          <div className="fixed inset-0 bg-black/50 backdrop-blur-xs z-50 flex items-end sm:items-center justify-center p-3 pb-[calc(0.75rem+env(safe-area-inset-bottom))]">
+          <div className="fixed inset-0 bg-slate-950/60 backdrop-blur-xs z-50 flex items-end sm:items-center justify-center p-3 pb-[calc(0.75rem+env(safe-area-inset-bottom))]">
             <div
-              className={`w-full max-w-md rounded-[28px] p-5 border flex flex-col max-h-[88dvh] gap-3 ${cardBg}`}
+              className={`w-full max-w-md rounded-3xl p-5 border flex flex-col max-h-[88dvh] gap-3 ${cardBg}`}
             >
               <div className="flex justify-between items-center shrink-0">
                 <div>
                   <h3 className="font-bold text-base">Full מעשרות</h3>
-                  <p className="text-[11px] font-semibold text-[#0B57D0] tabular-nums">
+                  <p className="text-[11px] font-semibold text-emerald-700 tabular-nums">
                     {maaserFromDate || maaserToDate ? 'Filtered: ' : 'All-Time: '}
                     {formatILS(filteredMaaserGivenTotal)}
                   </p>
@@ -3680,9 +3433,7 @@ export default function App() {
                   <button
                     type="button"
                     onClick={handleExportMaaserExcel}
-                    className={`text-[11px] font-semibold px-3 py-1.5 rounded-full flex items-center gap-1 ${
-                      darkMode ? 'bg-[#004A77] text-[#C2E7FF]' : 'bg-[#D3E3FD] text-[#041E49]'
-                    }`}
+                    className="text-[11px] font-semibold text-emerald-700 bg-emerald-500/10 px-2.5 py-1 rounded-full flex items-center gap-1"
                   >
                     <Download className="w-3.5 h-3.5" /> Excel
                   </button>
@@ -3715,7 +3466,7 @@ export default function App() {
                 </div>
               </div>
 
-              <div className="flex-1 min-h-0 overflow-y-auto no-scrollbar divide-y divide-[#E1E5EA]/60 dark:divide-[#2C3036]">
+              <div className="flex-1 min-h-0 overflow-y-auto no-scrollbar space-y-2">
                 {filteredMaaserDonations.map(renderDonationRow)}
               </div>
             </div>
@@ -3724,13 +3475,13 @@ export default function App() {
 
         {/* Add Manual Ma'aser Modal */}
         {showManualMaaserModal && (
-          <div className="fixed inset-0 bg-black/50 backdrop-blur-xs z-50 flex items-end sm:items-center justify-center p-4 pb-[calc(1rem+env(safe-area-inset-bottom))]">
+          <div className="fixed inset-0 bg-slate-950/60 backdrop-blur-xs z-50 flex items-end sm:items-center justify-center p-4 pb-[calc(1rem+env(safe-area-inset-bottom))]">
             <form
               onSubmit={handleAddManualMaaser}
-              className={`w-full max-w-sm rounded-[28px] p-5 border space-y-3.5 max-h-[85dvh] overflow-y-auto no-scrollbar ${cardBg}`}
+              className={`w-full max-w-sm rounded-3xl p-5 border space-y-3.5 max-h-[85dvh] overflow-y-auto no-scrollbar ${cardBg}`}
             >
               <div className="flex justify-between items-center">
-                <h3 className="font-bold text-base">Add Manual Ma&apos;aser</h3>
+                <h3 className="font-bold text-base">Add Manual Ma'aser</h3>
                 <button type="button" onClick={() => setShowManualMaaserModal(false)}>
                   <X className="w-5 h-5" />
                 </button>
@@ -3746,8 +3497,8 @@ export default function App() {
                 placeholder="Ma'aser amount in ₪"
                 value={manualMaaserAmount}
                 onChange={(e) => setManualMaaserAmount(e.target.value)}
-                className={`w-full rounded-2xl px-3.5 py-3 text-lg font-extrabold border focus:outline-none focus:border-[#0B57D0] ${
-                  darkMode ? 'bg-[#111315] border-[#2C3036]' : 'bg-[#F6F8FC] border-[#E1E5EA]'
+                className={`w-full rounded-xl px-3.5 py-3 text-lg font-extrabold border focus:outline-none focus:border-emerald-500 ${
+                  darkMode ? 'bg-zinc-950 border-zinc-800' : 'bg-slate-50 border-slate-200'
                 }`}
               />
 
@@ -3763,21 +3514,25 @@ export default function App() {
                 placeholder="Note / period (e.g., Sept–Oct backlog)"
                 value={manualMaaserNote}
                 onChange={(e) => setManualMaaserNote(e.target.value)}
-                className={`w-full rounded-2xl px-3.5 py-2.5 text-sm border focus:outline-none focus:border-[#0B57D0] ${
-                  darkMode ? 'bg-[#111315] border-[#2C3036]' : 'bg-[#F6F8FC] border-[#E1E5EA]'
+                className={`w-full rounded-xl px-3.5 py-2.5 text-sm border focus:outline-none focus:border-emerald-500 ${
+                  darkMode ? 'bg-zinc-950 border-zinc-800' : 'bg-slate-50 border-slate-200'
                 }`}
               />
 
               <button
                 type="submit"
                 disabled={savingManualMaaser}
-                className="w-full bg-[#0B57D0] hover:bg-[#0842A0] text-white font-semibold py-3 rounded-full text-sm transition disabled:opacity-50"
+                className="w-full bg-emerald-700 hover:bg-emerald-600 text-white font-bold py-3 rounded-xl text-sm transition disabled:opacity-50"
               >
                 {savingManualMaaser ? 'Saving...' : "Add Manual Ma'aser"}
               </button>
 
               {manualMaaserEntries.length > 0 && (
-                <div className="pt-3 border-t border-[#E1E5EA] dark:border-[#2C3036] space-y-2">
+                <div
+                  className={`pt-3 border-t space-y-2 ${
+                    darkMode ? 'border-zinc-800' : 'border-slate-100'
+                  }`}
+                >
                   <p className={`text-[11px] font-semibold ${subText}`}>
                     Saved Manual Entries ({manualMaaserEntries.length})
                   </p>
@@ -3785,8 +3540,8 @@ export default function App() {
                     {manualMaaserEntries.map((entry) => (
                       <div
                         key={entry.id}
-                        className={`flex items-center justify-between rounded-2xl px-3 py-2 text-xs border ${
-                          darkMode ? 'bg-[#111315] border-[#2C3036]' : 'bg-[#F6F8FC] border-[#E1E5EA]'
+                        className={`flex items-center justify-between rounded-xl px-3 py-2 text-xs border ${
+                          darkMode ? 'bg-zinc-950 border-zinc-800' : 'bg-slate-50 border-slate-200/80'
                         }`}
                       >
                         <div className="truncate pr-2">
@@ -3798,7 +3553,8 @@ export default function App() {
                           <button
                             type="button"
                             onClick={() => handleDeleteManualMaaser(entry.id)}
-                            className="p-1 opacity-50 hover:opacity-100 hover:text-rose-500"
+                            className="p-1 text-slate-400 hover:text-rose-500"
+                            title="Delete manual entry"
                           >
                             <Trash2 className="w-3.5 h-3.5" />
                           </button>
@@ -3814,9 +3570,9 @@ export default function App() {
 
         {/* Full Transactions Modal */}
         {showFullTxModal && (
-          <div className="fixed inset-0 bg-black/50 backdrop-blur-xs z-50 flex items-end sm:items-center justify-center p-3 pb-[calc(0.75rem+env(safe-area-inset-bottom))]">
+          <div className="fixed inset-0 bg-slate-950/60 backdrop-blur-xs z-50 flex items-end sm:items-center justify-center p-3 pb-[calc(0.75rem+env(safe-area-inset-bottom))]">
             <div
-              className={`w-full max-w-md rounded-[28px] p-5 border flex flex-col max-h-[88dvh] gap-3 ${cardBg}`}
+              className={`w-full max-w-md rounded-3xl p-5 border flex flex-col max-h-[88dvh] gap-3 ${cardBg}`}
             >
               <div className="flex justify-between items-center shrink-0">
                 <div>
@@ -3839,8 +3595,12 @@ export default function App() {
                     key={p.id}
                     type="button"
                     onClick={() => applyTxPreset(p.id)}
-                    className={`shrink-0 whitespace-nowrap text-xs font-semibold px-3.5 py-1.5 rounded-full border transition ${
-                      txPreset === p.id ? tonalPillActive : tonalPillIdle
+                    className={`shrink-0 inline-flex items-center justify-center whitespace-nowrap leading-none text-xs font-semibold px-3.5 py-2 rounded-full border transition ${
+                      txPreset === p.id
+                        ? 'bg-emerald-700 text-white border-emerald-700'
+                        : darkMode
+                        ? 'border-zinc-800 bg-zinc-950 text-zinc-300'
+                        : 'border-slate-200 bg-slate-50 text-slate-600'
                     }`}
                   >
                     {p.label}
@@ -3878,30 +3638,28 @@ export default function App() {
               </div>
 
               <div className="relative shrink-0">
-                <Search className={`w-3.5 h-3.5 absolute left-3.5 top-3 ${subText}`} />
+                <Search className={`w-3.5 h-3.5 absolute left-3 top-2.5 ${subText}`} />
                 <input
                   type="text"
                   placeholder="Search note or category..."
                   value={txSearch}
                   onChange={(e) => setTxSearch(e.target.value)}
-                  className={`w-full rounded-full pl-9 pr-3 py-2 text-xs border focus:outline-none focus:border-[#0B57D0] ${
-                    darkMode ? 'bg-[#111315] border-[#2C3036]' : 'bg-[#EAF1FB] border-transparent'
+                  className={`w-full rounded-xl pl-8 pr-3 py-2 text-xs border focus:outline-none focus:border-emerald-500 ${
+                    darkMode ? 'bg-zinc-950 border-zinc-800' : 'bg-slate-50 border-slate-200'
                   }`}
                 />
               </div>
 
               <div
-                className={`flex justify-between items-center px-3.5 py-2 rounded-2xl text-xs font-semibold shrink-0 ${
-                  darkMode ? 'bg-[#111315]' : 'bg-[#F6F8FC]'
+                className={`flex justify-between items-center px-3 py-2 rounded-2xl text-xs font-semibold border shrink-0 ${
+                  darkMode ? 'bg-zinc-950 border-zinc-800' : 'bg-slate-50 border-slate-200/80'
                 }`}
               >
-                <span className="text-[#137333] dark:text-emerald-400">
-                  Income: {formatILS(filteredTxTotals.inc)}
-                </span>
+                <span className="text-emerald-700">Income: {formatILS(filteredTxTotals.inc)}</span>
                 <span className="font-bold">Spent: {formatILS(filteredTxTotals.exp)}</span>
               </div>
 
-              <div className="flex-1 min-h-0 overflow-y-auto no-scrollbar divide-y divide-[#E1E5EA]/60 dark:divide-[#2C3036] pr-0.5">
+              <div className="flex-1 min-h-0 overflow-y-auto no-scrollbar space-y-2 pr-0.5">
                 {filteredFullTransactions.length === 0 ? (
                   <p className={`text-xs text-center py-8 ${subText}`}>
                     No transactions match this filter.
@@ -3916,10 +3674,10 @@ export default function App() {
 
         {/* Manage Categories Modal */}
         {showCatModal && (
-          <div className="fixed inset-0 bg-black/50 backdrop-blur-xs z-50 flex items-end sm:items-center justify-center p-4 pb-[calc(1rem+env(safe-area-inset-bottom))]">
+          <div className="fixed inset-0 bg-slate-950/60 backdrop-blur-xs z-50 flex items-end sm:items-center justify-center p-4 pb-[calc(1rem+env(safe-area-inset-bottom))]">
             <form
               onSubmit={handleSaveAllCategories}
-              className={`w-full max-w-md rounded-[28px] p-5 border space-y-4 max-h-[85dvh] overflow-y-auto no-scrollbar ${cardBg}`}
+              className={`w-full max-w-md rounded-3xl p-5 border space-y-4 max-h-[85dvh] overflow-y-auto no-scrollbar ${cardBg}`}
             >
               <div className="flex justify-between items-center">
                 <div>
@@ -3932,15 +3690,17 @@ export default function App() {
               </div>
 
               {catError && (
-                <p className="text-xs text-[#B3261E] bg-[#F9DEDC] p-2.5 rounded-2xl">{catError}</p>
+                <p className="text-xs text-rose-600 bg-rose-50 border border-rose-200 p-2.5 rounded-xl">
+                  {catError}
+                </p>
               )}
 
-              <div className="space-y-2">
+              <div className="space-y-2.5">
                 {editedCats.map((cat, idx) => (
                   <div
                     key={cat.id}
-                    className={`p-2.5 rounded-2xl border flex items-center justify-between gap-2 ${
-                      darkMode ? 'bg-[#111315] border-[#2C3036]' : 'bg-[#F6F8FC] border-[#E1E5EA]'
+                    className={`p-3 rounded-2xl border flex items-center justify-between gap-2 ${
+                      darkMode ? 'bg-zinc-950/60 border-zinc-800' : 'bg-slate-50 border-slate-200/80'
                     }`}
                   >
                     <input
@@ -3953,7 +3713,7 @@ export default function App() {
                         );
                       }}
                       className={`flex-1 rounded-xl px-2.5 py-1.5 text-xs font-semibold border ${
-                        darkMode ? 'bg-[#1B1E22] border-[#2C3036]' : 'bg-white border-[#E1E5EA]'
+                        darkMode ? 'bg-zinc-900 border-zinc-700' : 'bg-white border-slate-200'
                       }`}
                     />
                     <button
@@ -3965,8 +3725,10 @@ export default function App() {
                           )
                         )
                       }
-                      className={`text-[11px] px-2.5 py-1 rounded-full font-semibold ${
-                        cat.is_essential ? tonalPillActive : tonalPillIdle
+                      className={`text-[11px] px-2.5 py-1 rounded-full font-semibold border ${
+                        cat.is_essential
+                          ? 'bg-slate-200 dark:bg-zinc-800 text-slate-800 dark:text-zinc-200 border-slate-300 dark:border-zinc-700'
+                          : 'bg-emerald-500/10 text-emerald-700 border-emerald-500/30'
                       }`}
                     >
                       {cat.is_essential ? 'Essential' : 'Flexible'}
@@ -3974,7 +3736,7 @@ export default function App() {
                     <button
                       type="button"
                       onClick={() => handleDeleteCategory(cat.id)}
-                      className="p-1.5 opacity-50 hover:opacity-100 hover:text-rose-500"
+                      className="p-1.5 text-slate-400 hover:text-rose-500"
                       title="Delete category"
                     >
                       <Trash2 className="w-4 h-4" />
@@ -3983,14 +3745,20 @@ export default function App() {
                 ))}
               </div>
 
-              <div className="p-3 rounded-2xl border border-dashed border-[#C4C7C5] dark:border-[#3C4043] space-y-2.5">
+              <div
+                className={`p-3 rounded-2xl border border-dashed space-y-2.5 ${
+                  darkMode ? 'border-zinc-700' : 'border-slate-300'
+                }`}
+              >
                 <div className="flex items-center justify-between">
                   <p className="text-xs font-bold">Add New Category</p>
                   <button
                     type="button"
                     onClick={() => setNewCatEssential((v) => !v)}
                     className={`text-[11px] px-2.5 py-0.5 rounded-full font-semibold border ${
-                      newCatEssential ? tonalPillActive : tonalPillIdle
+                      newCatEssential
+                        ? 'bg-slate-200 dark:bg-zinc-800 text-slate-800 dark:text-zinc-200 border-slate-300 dark:border-zinc-700'
+                        : 'bg-emerald-500/10 text-emerald-700 border-emerald-500/30'
                     }`}
                   >
                     {newCatEssential ? 'Essential' : 'Flexible'}
@@ -4002,15 +3770,15 @@ export default function App() {
                     placeholder="Name (e.g., Water, Health)"
                     value={newCatName}
                     onChange={(e) => setNewCatName(e.target.value)}
-                    className={`flex-1 rounded-full px-3.5 py-2 text-xs border ${
-                      darkMode ? 'bg-[#111315] border-[#2C3036]' : 'bg-[#F6F8FC] border-[#E1E5EA]'
+                    className={`flex-1 rounded-xl px-2.5 py-2 text-xs border ${
+                      darkMode ? 'bg-zinc-950 border-zinc-800' : 'bg-slate-50 border-slate-200'
                     }`}
                   />
                   <select
                     value={newCatIcon}
                     onChange={(e) => setNewCatIcon(e.target.value)}
-                    className={`rounded-full px-2.5 py-1.5 text-xs border ${
-                      darkMode ? 'bg-[#111315] border-[#2C3036]' : 'bg-[#F6F8FC] border-[#E1E5EA]'
+                    className={`rounded-xl px-2 py-1.5 text-xs border ${
+                      darkMode ? 'bg-zinc-950 border-zinc-800' : 'bg-slate-50 border-slate-200'
                     }`}
                   >
                     <option value="Tag">General</option>
@@ -4025,7 +3793,7 @@ export default function App() {
                     type="button"
                     onClick={handleAddCategory}
                     disabled={!newCatName.trim() || savingCats}
-                    className={`text-xs font-semibold px-3.5 py-1.5 rounded-full disabled:opacity-40 ${tonalPillActive}`}
+                    className="bg-slate-900 dark:bg-zinc-700 text-white text-xs font-semibold px-3 py-1.5 rounded-xl disabled:opacity-40"
                   >
                     + Add
                   </button>
@@ -4035,7 +3803,7 @@ export default function App() {
               <button
                 type="submit"
                 disabled={savingCats}
-                className="w-full bg-[#0B57D0] hover:bg-[#0842A0] text-white font-semibold py-3 rounded-full disabled:opacity-50"
+                className="w-full bg-emerald-700 hover:bg-emerald-600 text-white font-bold py-3 rounded-xl shadow-md shadow-emerald-900/20 disabled:opacity-50"
               >
                 {savingCats ? 'Saving...' : 'Save Categories'}
               </button>
@@ -4045,10 +3813,10 @@ export default function App() {
 
         {/* Add Transaction Modal */}
         {showAddModal && (
-          <div className="fixed inset-0 bg-black/50 backdrop-blur-xs z-50 flex items-end sm:items-center justify-center p-4 pb-[calc(1rem+env(safe-area-inset-bottom))]">
+          <div className="fixed inset-0 bg-slate-950/60 backdrop-blur-xs z-50 flex items-end sm:items-center justify-center p-4 pb-[calc(1rem+env(safe-area-inset-bottom))]">
             <form
               onSubmit={handleAddTransaction}
-              className={`w-full max-w-sm rounded-[28px] p-5 border space-y-3.5 ${cardBg}`}
+              className={`w-full max-w-sm rounded-3xl p-5 border space-y-3.5 ${cardBg}`}
             >
               <div className="flex justify-between items-center">
                 <h3 className="font-bold text-base">New Entry (₪)</h3>
@@ -4068,10 +3836,10 @@ export default function App() {
                 type="button"
                 disabled={scanningReceipt}
                 onClick={() => receiptInputRef.current?.click()}
-                className={`w-full py-2.5 px-3.5 rounded-full flex items-center justify-center gap-2 text-xs font-semibold transition ${
+                className={`w-full py-2.5 px-3.5 rounded-2xl border border-dashed flex items-center justify-center gap-2 text-xs font-bold transition ${
                   darkMode
-                    ? 'bg-[#004A77] text-[#C2E7FF]'
-                    : 'bg-[#D3E3FD] text-[#041E49]'
+                    ? 'border-emerald-500/50 bg-emerald-500/10 text-emerald-300'
+                    : 'border-emerald-600/50 bg-emerald-50/80 text-emerald-800'
                 }`}
               >
                 {scanningReceipt ? (
@@ -4088,7 +3856,7 @@ export default function App() {
               </button>
 
               {scanError && (
-                <p className="text-[11px] text-[#B3261E] bg-[#F9DEDC] px-3 py-1.5 rounded-2xl">
+                <p className="text-[11px] text-rose-600 bg-rose-50 px-3 py-1.5 rounded-xl">
                   {scanError}
                 </p>
               )}
@@ -4099,8 +3867,12 @@ export default function App() {
                     key={t}
                     type="button"
                     onClick={() => setTxType(t)}
-                    className={`py-2 rounded-full text-xs font-semibold capitalize border transition ${
-                      txType === t ? tonalPillActive : tonalPillIdle
+                    className={`py-2 rounded-xl text-xs font-bold capitalize border transition ${
+                      txType === t
+                        ? 'bg-emerald-700 text-white border-emerald-700'
+                        : darkMode
+                        ? 'border-zinc-800'
+                        : 'border-slate-200 bg-slate-50'
                     }`}
                   >
                     {t}
@@ -4118,8 +3890,8 @@ export default function App() {
                 placeholder="Amount in ₪"
                 value={amount}
                 onChange={(e) => setAmount(e.target.value)}
-                className={`w-full rounded-2xl px-3.5 py-3 text-lg font-extrabold border ${
-                  darkMode ? 'bg-[#111315] border-[#2C3036]' : 'bg-[#F6F8FC] border-[#E1E5EA]'
+                className={`w-full rounded-xl px-3.5 py-3 text-lg font-extrabold border ${
+                  darkMode ? 'bg-zinc-950 border-zinc-800' : 'bg-slate-50 border-slate-200'
                 }`}
               />
 
@@ -4127,8 +3899,8 @@ export default function App() {
                 <select
                   value={categoryId}
                   onChange={(e) => setCategoryId(e.target.value)}
-                  className={`w-full rounded-2xl px-3.5 py-2.5 text-sm font-medium border ${
-                    darkMode ? 'bg-[#111315] border-[#2C3036]' : 'bg-[#F6F8FC] border-[#E1E5EA]'
+                  className={`w-full rounded-xl px-3.5 py-2.5 text-sm font-medium border ${
+                    darkMode ? 'bg-zinc-950 border-zinc-800' : 'bg-slate-50 border-slate-200'
                   }`}
                 >
                   {categories.map((c) => (
@@ -4144,8 +3916,8 @@ export default function App() {
                 placeholder={txType === 'income' ? 'Income source' : 'Store / Note'}
                 value={note}
                 onChange={(e) => setNote(e.target.value)}
-                className={`w-full rounded-2xl px-3.5 py-2.5 text-sm border ${
-                  darkMode ? 'bg-[#111315] border-[#2C3036]' : 'bg-[#F6F8FC] border-[#E1E5EA]'
+                className={`w-full rounded-xl px-3.5 py-2.5 text-sm border ${
+                  darkMode ? 'bg-zinc-950 border-zinc-800' : 'bg-slate-50 border-slate-200'
                 }`}
               />
 
@@ -4159,7 +3931,7 @@ export default function App() {
               <button
                 type="submit"
                 disabled={submittingTx}
-                className="w-full bg-[#0B57D0] hover:bg-[#0842A0] text-white font-semibold py-3 rounded-full disabled:opacity-50"
+                className="w-full bg-emerald-700 hover:bg-emerald-600 text-white font-bold py-3 rounded-xl shadow-md shadow-emerald-900/20 disabled:opacity-50"
               >
                 {submittingTx ? 'Saving...' : 'Save Entry'}
               </button>
@@ -4169,10 +3941,10 @@ export default function App() {
 
         {/* Add Recurring Bill Modal */}
         {showBillModal && (
-          <div className="fixed inset-0 bg-black/50 backdrop-blur-xs z-50 flex items-end sm:items-center justify-center p-4 pb-[calc(1rem+env(safe-area-inset-bottom))]">
+          <div className="fixed inset-0 bg-slate-950/60 backdrop-blur-xs z-50 flex items-end sm:items-center justify-center p-4 pb-[calc(1rem+env(safe-area-inset-bottom))]">
             <form
               onSubmit={handleAddBill}
-              className={`w-full max-w-sm rounded-[28px] p-5 border space-y-3.5 ${cardBg}`}
+              className={`w-full max-w-sm rounded-3xl p-5 border space-y-3.5 ${cardBg}`}
             >
               <div className="flex justify-between items-center">
                 <h3 className="font-bold text-base">Add Recurring Bill</h3>
@@ -4186,8 +3958,8 @@ export default function App() {
                 placeholder="Bill name (e.g., Rent, Arnona, Water)"
                 value={billTitle}
                 onChange={(e) => setBillTitle(e.target.value)}
-                className={`w-full rounded-2xl px-3.5 py-2.5 text-sm border ${
-                  darkMode ? 'bg-[#111315] border-[#2C3036]' : 'bg-[#F6F8FC] border-[#E1E5EA]'
+                className={`w-full rounded-xl px-3.5 py-2.5 text-sm border ${
+                  darkMode ? 'bg-zinc-950 border-zinc-800' : 'bg-slate-50 border-slate-200'
                 }`}
               />
               <input
@@ -4200,8 +3972,8 @@ export default function App() {
                 placeholder="Monthly amount in ₪"
                 value={billAmount}
                 onChange={(e) => setBillAmount(e.target.value)}
-                className={`w-full rounded-2xl px-3.5 py-2.5 text-sm border ${
-                  darkMode ? 'bg-[#111315] border-[#2C3036]' : 'bg-[#F6F8FC] border-[#E1E5EA]'
+                className={`w-full rounded-xl px-3.5 py-2.5 text-sm border ${
+                  darkMode ? 'bg-zinc-950 border-zinc-800' : 'bg-slate-50 border-slate-200'
                 }`}
               />
               <input
@@ -4214,14 +3986,14 @@ export default function App() {
                 placeholder="Due day of month (1-31)"
                 value={billDueDay}
                 onChange={(e) => setBillDueDay(e.target.value)}
-                className={`w-full rounded-2xl px-3.5 py-2.5 text-sm border ${
-                  darkMode ? 'bg-[#111315] border-[#2C3036]' : 'bg-[#F6F8FC] border-[#E1E5EA]'
+                className={`w-full rounded-xl px-3.5 py-2.5 text-sm border ${
+                  darkMode ? 'bg-zinc-950 border-zinc-800' : 'bg-slate-50 border-slate-200'
                 }`}
               />
               <button
                 type="submit"
                 disabled={submittingBill}
-                className="w-full bg-[#0B57D0] hover:bg-[#0842A0] text-white font-semibold py-3 rounded-full disabled:opacity-50"
+                className="w-full bg-emerald-700 hover:bg-emerald-600 text-white font-bold py-3 rounded-xl shadow-md shadow-emerald-900/20 disabled:opacity-50"
               >
                 {submittingBill ? 'Saving...' : 'Save Bill'}
               </button>
