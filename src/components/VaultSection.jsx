@@ -177,6 +177,10 @@ export default function VaultSection({
     setCopiedVaultField(false);
     setShowVaultResetConfirm(false);
     setVaultResetText('');
+    setCompressingPhotos(false);
+    setSavingVaultItem(false);
+    setAddingExtraPhoto(false);
+    setDecryptingVaultItem(false);
   };
 
   useEffect(() => {
@@ -424,9 +428,7 @@ export default function VaultSection({
         setVaultError(err.message || 'Could not process one or more photos.');
       }
     } finally {
-      if (lockGenRef.current === startGen) {
-        setCompressingPhotos(false);
-      }
+      setCompressingPhotos(false);
     }
   };
 
@@ -507,9 +509,7 @@ export default function VaultSection({
         setVaultError(err.message || 'Could not encrypt & save item.');
       }
     } finally {
-      if (lockGenRef.current === startGen) {
-        setSavingVaultItem(false);
-      }
+      setSavingVaultItem(false);
     }
   };
 
@@ -592,7 +592,7 @@ export default function VaultSection({
         setVaultError(err?.message || 'Could not decrypt item.');
       }
     } finally {
-      if (openReqIdRef.current === reqId && lockGenRef.current === startGen) {
+      if (openReqIdRef.current === reqId) {
         setDecryptingVaultItem(false);
       }
     }
@@ -635,7 +635,6 @@ export default function VaultSection({
 
         addedMeta.push({ path, iv, label });
 
-        // buffer is already the compressed unencrypted JPEG ArrayBuffer
         const decBlob = new Blob([buffer], { type: 'image/jpeg' });
         const url = URL.createObjectURL(decBlob);
         newUrls.push({ label, url, blob: decBlob });
@@ -645,7 +644,6 @@ export default function VaultSection({
 
       let mergedPhotos = null;
 
-      // Try atomic DB append RPC first if available, else fall back to deduplicated merge
       const rpcRes = await supabase.rpc('append_vault_item_photos', {
         p_item_id: targetItemId,
         p_new_photos: addedMeta,
@@ -692,9 +690,7 @@ export default function VaultSection({
         setVaultError(err.message || 'Could not attach additional photos.');
       }
     } finally {
-      if (lockGenRef.current === startGen) {
-        setAddingExtraPhoto(false);
-      }
+      setAddingExtraPhoto(false);
     }
   };
 

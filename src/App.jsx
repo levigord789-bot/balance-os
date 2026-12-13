@@ -315,17 +315,23 @@ export default function App() {
         return;
       }
 
-      const list = Array.isArray(data) ? data : [];
+const list = Array.isArray(data) ? data : [];
       setRegisteredDevices(list);
 
-      const savedCredId = localStorage.getItem('balanceos_device_cred_id');
-      const isApprovedDevice =
-        Boolean(savedCredId) && list.some((d) => d.credential_id === savedCredId);
-
-      if (list.length > 0 && !isApprovedDevice) {
-        setPasskeyRequired(true);
-      } else {
+      if (list.length === 0) {
         setPasskeyRequired(false);
+        checkedGateUserIdRef.current = userId;
+        return;
+      }
+
+      const { data: isApproved, error: rpcErr } = await supabase.rpc('is_current_device_approved');
+      if (rpcErr) {
+        setPasskeyRequired(true);
+        setPasskeyError('Could not verify device session. Tap Verify Device Passkey below.');
+      } else if (isApproved) {
+        setPasskeyRequired(false);
+      } else {
+        setPasskeyRequired(true);
       }
       checkedGateUserIdRef.current = userId;
     } catch {
@@ -537,15 +543,14 @@ export default function App() {
           cRes.data?.[0]?.household_id ||
           null;
 
-        if (!devRes.error && devRes.data) {
+       if (!devRes.error && devRes.data) {
           setRegisteredDevices(devRes.data);
-          const savedCredId = localStorage.getItem('balanceos_device_cred_id');
-          if (
-            devRes.data.length > 0 &&
-            (!savedCredId || !devRes.data.some((d) => d.credential_id === savedCredId))
-          ) {
-            setPasskeyRequired(true);
-            return;
+          if (devRes.data.length > 0) {
+            const { data: sessionApproved } = await supabase.rpc('is_current_device_approved');
+            if (!sessionApproved) {
+              setPasskeyRequired(true);
+              return;
+            }
           }
         }
 
@@ -724,12 +729,13 @@ export default function App() {
         (p) => {
           if (p.eventType === 'INSERT' && p.new) {
             setRegisteredDevices((prev) => upsertById(prev, p.new, false));
-          } else if (p.eventType === 'DELETE' && p.old?.id) {
+         } else if (p.eventType === 'DELETE' && p.old?.id) {
             setRegisteredDevices((prev) => {
               const next = prev.filter((row) => row.id !== p.old.id);
-              const savedCredId = localStorage.getItem('balanceos_device_cred_id');
-              if (next.length > 0 && (!savedCredId || !next.some((d) => d.credential_id === savedCredId))) {
-                setPasskeyRequired(true);
+              if (next.length > 0) {
+                supabase.rpc('is_current_device_approved').then(({ data: ok }) => {
+                  if (!ok) setPasskeyRequired(true);
+                });
               }
               return next;
             });
@@ -1153,17 +1159,16 @@ export default function App() {
     await supabase.auth.signOut();
   };
 
-  // Server-Verified WebAuthn Verification & Enrollment (Supports Hybrid QR Passkeys)
+ // Server-Verified WebAuthn Verification & Enrollment (Supports Hybrid QR Passkeys)
   const handleVerifyPasskey = async () => {
     if (!registeredDevices.length || passkeyVerifying) return;
     setPasskeyVerifying(true);
     setPasskeyError('');
     try {
       if (!window.PublicKeyCredential || !navigator.credentials) {
-        throw new Error('Passkeys are not supported in this browser.');
+        throw new Error('This browser does not support device passkeys.');
       }
 
-      // 1. Request a single-use cryptographic challenge from the server
       const { data: chalData, error: chalErr } = await supabase.functions.invoke(
         'ai-finance-assistant',
         {
@@ -1171,7 +1176,9 @@ export default function App() {
         }
       );
       if (chalErr || !chalData?.challenge || !chalData?.challengeId) {
-        throw new Error(chalErr?.message || chalData?.error || 'Could not start passkey challenge.');
+        throw new Error(
+          chalErr?.message || chalData?.error || 'Could not start passkey verification.'
+        );
       }
 
       const allowCredentials = registeredDevices.map((d) => ({
@@ -1193,20 +1200,16 @@ export default function App() {
         publicKey: publicKeyOptions,
       });
 
-      if (!assertion?.rawId || !assertion?.response) {
-        throw new Error('No passkey response received.');
-      }
+      if (!assertion) throw new Error('Passkey verification was canceled.');
+      const matchedCredId = bufToBase64(assertion.rawId);
 
-      const credB64 = bufToBase64(assertion.rawId);
-
-      // 2. Verify ECDSA/RSA signature & challenge server-side
       const { data: verifyData, error: verifyErr } = await supabase.functions.invoke(
         'ai-finance-assistant',
         {
           body: {
             mode: 'webauthn_verify',
             challengeId: chalData.challengeId,
-            credentialId: credB64,
+            credentialId: matchedCredId,
             authenticatorData: bufToBase64(assertion.response.authenticatorData),
             clientDataJSON: bufToBase64(assertion.response.clientDataJSON),
             signature: bufToBase64(assertion.response.signature),
@@ -1215,18 +1218,18 @@ export default function App() {
       );
 
       if (verifyErr || !verifyData?.verified) {
-        throw new Error(verifyErr?.message || verifyData?.error || 'Passkey signature rejected.');
+        throw new Error(verifyErr?.message || verifyData?.error || 'Passkey verification failed.');
       }
 
-      localStorage.setItem('balanceos_device_cred_id', credB64);
+      localStorage.setItem('balanceos_device_cred_id', matchedCredId);
       setPasskeyRequired(false);
     } catch (err) {
       setPasskeyError(
         err?.name === 'NotAllowedError'
-          ? 'Verification canceled or timed out. Tap Verify again, or approve via QR code from a registered phone.'
+          ? 'Passkey prompt was canceled or timed out. Tap Verify Device Passkey to try again.'
           : err?.name === 'SecurityError'
           ? 'Passkey domain mismatch on this URL. Open BalanceOS on its main domain.'
-          : err.message || 'Passkey verification failed on this device.'
+          : err.message || 'Could not verify this device.'
       );
     } finally {
       setPasskeyVerifying(false);
@@ -1235,13 +1238,25 @@ export default function App() {
 
   const handleEnrollDevicePasskey = async (e) => {
     e.preventDefault();
-    if (registeredDevices.length >= 3 || enrollingDevice || !session?.user) return;
+    if (enrollingDevice || registeredDevices.length >= 3 || !session?.user) return;
     setEnrollingDevice(true);
     setDeviceStatusMsg('');
     setPasskeyError('');
     try {
       if (!window.PublicKeyCredential || !navigator.credentials) {
         throw new Error('This browser does not support device passkeys.');
+      }
+
+      const { data: chalData, error: chalErr } = await supabase.functions.invoke(
+        'ai-finance-assistant',
+        {
+          body: { mode: 'webauthn_challenge', purpose: 'register' },
+        }
+      );
+      if (chalErr || !chalData?.challenge || !chalData?.challengeId) {
+        throw new Error(
+          chalErr?.message || chalData?.error || 'Could not start device registration.'
+        );
       }
 
       const label = newDeviceName.trim() || `Device ${registeredDevices.length + 1}`;
@@ -1258,7 +1273,7 @@ export default function App() {
 
       const credential = await navigator.credentials.create({
         publicKey: {
-          challenge: window.crypto.getRandomValues(new Uint8Array(32)),
+          challenge: base64ToBuf(chalData.challenge),
           rp: rpConfig,
           user: {
             id: uniqueUserId,
@@ -1292,21 +1307,29 @@ export default function App() {
       const credB64 = bufToBase64(credential.rawId);
       const publicKeyB64 = bufToBase64(spkiBuffer);
 
-      const { data, error } = await supabase
-        .from('webauthn_credentials')
-        .insert({
-          user_id: session.user.id,
-          household_id: activeHouseholdId,
-          credential_id: credB64,
-          public_key: publicKeyB64,
-          device_label: label,
-        })
-        .select('id, credential_id, device_label, created_at')
-        .single();
+      const { data: regData, error: regErr } = await supabase.functions.invoke(
+        'ai-finance-assistant',
+        {
+          body: {
+            mode: 'webauthn_register',
+            challengeId: chalData.challengeId,
+            credentialId: credB64,
+            publicKey: publicKeyB64,
+            clientDataJSON: bufToBase64(credential.response.clientDataJSON),
+            deviceLabel: label,
+          },
+        }
+      );
 
-      if (error) throw error;
+      if (regErr || !regData?.registered) {
+        throw new Error(regErr?.message || regData?.error || 'Could not register this device.');
+      }
 
-      setRegisteredDevices((prev) => upsertById(prev, data, false));
+      if (regData.device) {
+        setRegisteredDevices((prev) => upsertById(prev, regData.device, false));
+      } else {
+        await checkDeviceGate(session.user.id);
+      }
       localStorage.setItem('balanceos_device_cred_id', credB64);
       setNewDeviceName('');
       setDeviceStatusMsg(`${label} registered.`);

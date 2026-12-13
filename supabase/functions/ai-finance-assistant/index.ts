@@ -135,12 +135,26 @@ serve(async (req) => {
     const body = await req.json();
     const { message = '', history = [], context = {}, imageBase64, mimeType, mode } = body;
 
+    const serviceRoleKey = Deno.env.get('SUPABASE_SERVICE_ROLE_KEY') || '';
+    const adminSupabase = serviceRoleKey ? createClient(supabaseUrl, serviceRoleKey) : null;
+
+    const getJwtSessionId = (authHeaderStr: string): string | null => {
+      try {
+        const rawToken = authHeaderStr.replace(/^Bearer\s+/i, '').trim();
+        const parts = rawToken.split('.');
+        if (parts.length < 2) return null;
+        const claims = JSON.parse(new TextDecoder().decode(b64OrUrlToBytes(parts[1])));
+        return typeof claims?.session_id === 'string' && claims.session_id ? claims.session_id : null;
+      } catch {
+        return null;
+      }
+    };
+
     // Mode 0A: Issue single-use server WebAuthn challenge
     if (mode === 'webauthn_challenge') {
       const purpose = body.purpose === 'register' ? 'register' : 'authenticate';
       const challenge = bytesToStdBase64(crypto.getRandomValues(new Uint8Array(32)));
 
-      // Clean up any expired challenges for this user first
       await supabase
         .from('webauthn_challenges')
         .delete()
@@ -159,7 +173,7 @@ serve(async (req) => {
       return jsonResponse({ challengeId: chalRow.id, challenge: chalRow.challenge });
     }
 
-    // Mode 0B: Cryptographically verify WebAuthn assertion signature
+    // Mode 0B: Cryptographically verify WebAuthn assertion signature & bind to server session
     if (mode === 'webauthn_verify') {
       const { challengeId, credentialId, authenticatorData, clientDataJSON, signature } = body;
       if (!challengeId || !credentialId || !authenticatorData || !clientDataJSON || !signature) {
@@ -171,6 +185,7 @@ serve(async (req) => {
         .select('*')
         .eq('id', challengeId)
         .eq('user_id', user.id)
+        .eq('purpose', 'authenticate')
         .gt('expires_at', new Date().toISOString())
         .maybeSingle();
 
@@ -285,16 +300,88 @@ serve(async (req) => {
         return jsonResponse({ error: 'Cryptographic passkey verification failed' });
       }
 
+      const sessionId = getJwtSessionId(authHeader);
+      if (!adminSupabase || !sessionId) {
+        return jsonResponse({ error: 'Server session approval unavailable' });
+      }
+
       const view = new DataView(authDataBytes.buffer, authDataBytes.byteOffset + 33, 4);
       const nextSignCount = view.getUint32(0, false);
       if (nextSignCount > Number(credRow.sign_count || 0)) {
-        await supabase
+        await adminSupabase
           .from('webauthn_credentials')
           .update({ sign_count: nextSignCount })
           .eq('id', credRow.id);
       }
 
+      const { error: approveErr } = await adminSupabase.rpc('approve_device_session', {
+        p_session_id: sessionId,
+        p_user_id: user.id,
+        p_credential_id: credRow.credential_id,
+      });
+      if (approveErr) {
+        return jsonResponse({ error: approveErr.message || 'Could not approve device session' });
+      }
+
       return jsonResponse({ verified: true });
+    }
+
+    // Mode 0C: Server-verified passkey registration (enforces challenge, origin, max 3 devices, & prior passkey check)
+    if (mode === 'webauthn_register') {
+      const { challengeId, credentialId, publicKey, clientDataJSON, deviceLabel } = body;
+      if (!challengeId || !credentialId || !publicKey || !clientDataJSON) {
+        return jsonResponse({ error: 'Missing passkey registration fields' });
+      }
+      if (!adminSupabase) {
+        return jsonResponse({ error: 'Server registration unavailable' });
+      }
+
+      const { data: chalRow, error: chalErr } = await supabase
+        .from('webauthn_challenges')
+        .select('*')
+        .eq('id', challengeId)
+        .eq('user_id', user.id)
+        .eq('purpose', 'register')
+        .gt('expires_at', new Date().toISOString())
+        .maybeSingle();
+
+      await supabase.from('webauthn_challenges').delete().eq('id', challengeId);
+
+      if (chalErr || !chalRow) {
+        return jsonResponse({ error: 'Registration challenge expired or invalid' });
+      }
+
+      const clientDataBytes = b64OrUrlToBytes(clientDataJSON);
+      const clientData = JSON.parse(new TextDecoder().decode(clientDataBytes));
+      const expectedChalBytes = b64OrUrlToBytes(chalRow.challenge);
+      const receivedChalBytes = b64OrUrlToBytes(String(clientData.challenge || ''));
+
+      if (clientData.type !== 'webauthn.create' || !bytesEqual(expectedChalBytes, receivedChalBytes)) {
+        return jsonResponse({ error: 'Registration challenge mismatch' });
+      }
+
+      const reqOrigin = req.headers.get('origin');
+      if (reqOrigin && clientData.origin !== reqOrigin) {
+        return jsonResponse({ error: 'Registration origin mismatch' });
+      }
+
+      const sessionId = getJwtSessionId(authHeader);
+      const { data: regDevice, error: regErr } = await adminSupabase.rpc(
+        'register_webauthn_credential',
+        {
+          p_user_id: user.id,
+          p_session_id: sessionId,
+          p_credential_id: credentialId,
+          p_public_key: publicKey,
+          p_device_label: String(deviceLabel || 'Registered Device').slice(0, 80),
+        }
+      );
+
+      if (regErr) {
+        return jsonResponse({ error: regErr.message || 'Could not register device' });
+      }
+
+      return jsonResponse({ registered: true, device: regDevice });
     }
 
     const apiKey = Deno.env.get('GEMINI_API_KEY');
@@ -390,7 +477,6 @@ Rules:
         .limit(50),
     ]);
 
-    // Never trust householdId from client request body
     const myMember = (mRes.data || []).find((m: any) => m.user_id === user.id);
     const householdId = myMember?.household_id || null;
     const categories = cRes.data || [];
@@ -593,7 +679,6 @@ Return ONLY valid JSON matching this schema:
           if (listRes.error && listRes.error.code === '42703' && householdId) {
             listRes = await supabase.from('shopping_lists').insert(newListBase).select().single();
           }
-          // Handle concurrent Quick List creation via unique index
           if (listRes.error && listRes.error.code === '23505' && isQuickReq) {
             const existingRes = await supabase
               .from('shopping_lists')
