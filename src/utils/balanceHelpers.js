@@ -17,7 +17,13 @@ export const sanitizeAmount = (val) => {
 };
 
 export const formatILS = (num) =>
-  `₪${sanitizeAmount(num).toLocaleString('en-IL', { maximumFractionDigits: 0 })}`;
+  `\u20AA${sanitizeAmount(num).toLocaleString('en-IL', { maximumFractionDigits: 0 })}`;
+
+export const sanitizeCsvCell = (val) => {
+  const str = String(val ?? '').replace(/"/g, '""');
+  const guarded = /^[=+\-@\t\r]/.test(str.trimStart()) ? `'${str}` : str;
+  return `"${guarded}"`;
+};
 
 export const toLocalDateStr = (d = new Date()) => {
   if (typeof d === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(d.trim())) return d.trim();
@@ -54,7 +60,7 @@ export const getClampedBillDueDay = (dueDay, year = new Date().getFullYear(), mo
 export const getNextMonthKeyClamped = (monthKey, dueDay = 1) => {
   const [y, m] = String(monthKey || currentMonthKey()).slice(0, 7).split('-').map(Number);
   if (!y || !m) return currentMonthKey();
-  const nextMonthIndex = m; // m is 1-based, so as 0-based index this is next month
+  const nextMonthIndex = m;
   const clampedDay = getClampedBillDueDay(dueDay, y, nextMonthIndex);
   const nextDate = new Date(y, nextMonthIndex, clampedDay);
   return toLocalDateStr(nextDate).slice(0, 7);
@@ -135,7 +141,6 @@ export const decryptBytesToBlobAndUrl = async (key, arrayBuffer, ivBase64) => {
   };
 };
 
-// Safe Canvas Sizing for iOS Safari (~16.7MP limit)
 const getSafeCanvasDimensions = (origWidth, origHeight, maxDim) => {
   let width = origWidth;
   let height = origHeight;
@@ -282,7 +287,6 @@ export const parseExtractedRecipeJson = (data) => {
 export const isValidWebAuthnRpId = (hostname) => {
   if (!hostname) return false;
   if (hostname === 'localhost') return true;
-  // Reject IPv4 or IPv6 addresses
   if (/^\d{1,3}(\.\d{1,3}){3}$/.test(hostname)) return false;
   if (hostname.includes(':') || hostname.startsWith('[')) return false;
   return hostname.includes('.');

@@ -7,7 +7,7 @@ import {
   Tag, Pencil, Mic, Square, Calendar, Search,
   Camera, Loader2, Menu, Heart, Check, Download, ChefHat, RotateCcw,
   ChevronDown, ChevronUp, ChevronRight, ChevronLeft, Lock, ShieldCheck,
-  KeyRound, Smartphone, AlertCircle
+  KeyRound, AlertCircle
 } from 'lucide-react';
 import {
   DEFAULT_LOGIN_EMAIL,
@@ -61,9 +61,9 @@ export default function App() {
   const [authError, setAuthError] = useState('');
   const [syncError, setSyncError] = useState('');
 
-  // Native Browser 3-Device Hardware Passkey Gate
+  // Server-Verified 3-Device Hardware Passkey Gate
   const [deviceGateChecked, setDeviceGateChecked] = useState(false);
-  const [deviceRegistryRow, setDeviceRegistryRow] = useState(null);
+  const [registeredDevices, setRegisteredDevices] = useState([]);
   const [passkeyRequired, setPasskeyRequired] = useState(false);
   const [passkeyVerifying, setPasskeyVerifying] = useState(false);
   const [passkeyError, setPasskeyError] = useState('');
@@ -82,9 +82,9 @@ export default function App() {
   const [members, setMembers] = useState([]);
   const [categories, setCategories] = useState([]);
   const [transactions, setTransactions] = useState([]);
+  const [householdTotals, setHouseholdTotals] = useState(null);
   const [bills, setBills] = useState([]);
   const [donations, setDonations] = useState([]);
-  const [manualMaaserRow, setManualMaaserRow] = useState(null);
   const [manualMaaserEntries, setManualMaaserEntries] = useState([]);
   const [loadingData, setLoadingData] = useState(false);
   const [realtimeReconnectKey, setRealtimeReconnectKey] = useState(0);
@@ -94,6 +94,7 @@ export default function App() {
   const [donationAmount, setDonationAmount] = useState('');
   const [donationDate, setDonationDate] = useState(() => toLocalDateStr(new Date()));
   const [savingDonation, setSavingDonation] = useState(false);
+  const [deletingDonationIds, setDeletingDonationIds] = useState({});
   const [maaserError, setMaaserError] = useState('');
   const [showFullMaaserModal, setShowFullMaaserModal] = useState(false);
 
@@ -103,6 +104,7 @@ export default function App() {
   const [manualMaaserDate, setManualMaaserDate] = useState(() => toLocalDateStr(new Date()));
   const [manualMaaserNote, setManualMaaserNote] = useState('');
   const [savingManualMaaser, setSavingManualMaaser] = useState(false);
+  const [deletingManualIds, setDeletingManualIds] = useState({});
 
   // Maasrot History Date Filter State
   const [maaserFromDate, setMaaserFromDate] = useState('');
@@ -181,6 +183,7 @@ export default function App() {
   const [voiceLang, setVoiceLang] = useState('he-IL');
   const recognitionRef = useRef(null);
   const chatImageInputRef = useRef(null);
+  const chatEndRef = useRef(null);
   const [messages, setMessages] = useState(INITIAL_CHAT_MESSAGES);
   const messagesRef = useRef(messages);
   messagesRef.current = messages;
@@ -197,14 +200,6 @@ export default function App() {
   const deviceGateCheckedRef = useRef(deviceGateChecked);
   deviceGateCheckedRef.current = deviceGateChecked;
 
-  const registeredDevices = useMemo(
-    () =>
-      Array.isArray(deviceRegistryRow?.encrypted_payload?.devices)
-        ? deviceRegistryRow.encrypted_payload.devices
-        : [],
-    [deviceRegistryRow]
-  );
-
   const lockVaultImmediately = useCallback(() => {
     setVaultKey(null);
   }, []);
@@ -216,15 +211,15 @@ export default function App() {
     setMembers([]);
     setCategories([]);
     setTransactions([]);
+    setHouseholdTotals(null);
     setBills([]);
     setDonations([]);
-    setManualMaaserRow(null);
     setManualMaaserEntries([]);
     setShoppingLists([]);
     setShoppingItems([]);
     setRecipes([]);
     setVaultRows([]);
-    setDeviceRegistryRow(null);
+    setRegisteredDevices([]);
     setPasskeyRequired(false);
     setDeviceGateChecked(false);
     setPasskeyError('');
@@ -280,13 +275,13 @@ export default function App() {
     };
   }, [vaultKey, lockVaultImmediately]);
 
-  // Stop speech recognition if widget closes, page switches, or component unmounts
+  // Stop speech recognition if widget closes, Vault opens, or component unmounts
   useEffect(() => {
-    if (!showFloatingAi && isListening) {
+    if ((!showFloatingAi || activePage === 'vault') && isListening) {
       recognitionRef.current?.abort();
       setIsListening(false);
     }
-  }, [showFloatingAi, isListening]);
+  }, [showFloatingAi, activePage, isListening]);
 
   useEffect(() => {
     return () => {
@@ -294,7 +289,13 @@ export default function App() {
     };
   }, []);
 
-const checkDeviceGate = useCallback(async (userId) => {
+  useEffect(() => {
+    if (showFloatingAi) {
+      chatEndRef.current?.scrollIntoView({ behavior: 'smooth' });
+    }
+  }, [messages, chatLoading, showFloatingAi]);
+
+  const checkDeviceGate = useCallback(async (userId) => {
     if (!userId) {
       setDeviceGateChecked(true);
       return;
@@ -304,26 +305,22 @@ const checkDeviceGate = useCallback(async (userId) => {
 
     try {
       const { data, error } = await supabase
-        .from('vault_items')
-        .select('*')
-        .eq('user_id', userId)
-        .eq('category', '__DEVICES__')
-        .maybeSingle();
+        .from('webauthn_credentials')
+        .select('id, credential_id, device_label, created_at')
+        .order('created_at', { ascending: true });
 
       if (error) {
-        const hasLocalCred = Boolean(localStorage.getItem('balanceos_device_cred_id'));
-        setPasskeyRequired(!hasLocalCred);
+        setPasskeyRequired(true);
+        setPasskeyError('Could not verify registered devices. Check connection and retry.');
         return;
       }
 
-      setDeviceRegistryRow(data || null);
-      const list = Array.isArray(data?.encrypted_payload?.devices)
-        ? data.encrypted_payload.devices
-        : [];
+      const list = Array.isArray(data) ? data : [];
+      setRegisteredDevices(list);
 
       const savedCredId = localStorage.getItem('balanceos_device_cred_id');
       const isApprovedDevice =
-        Boolean(savedCredId) && list.some((d) => d.id === savedCredId);
+        Boolean(savedCredId) && list.some((d) => d.credential_id === savedCredId);
 
       if (list.length > 0 && !isApprovedDevice) {
         setPasskeyRequired(true);
@@ -332,34 +329,30 @@ const checkDeviceGate = useCallback(async (userId) => {
       }
       checkedGateUserIdRef.current = userId;
     } catch {
-      const hasLocalCred = Boolean(localStorage.getItem('balanceos_device_cred_id'));
-      setPasskeyRequired(!hasLocalCred);
+      setPasskeyRequired(true);
+      setPasskeyError('Network error verifying device passkey.');
     } finally {
       checkingGateInFlightRef.current = false;
       setDeviceGateChecked(true);
     }
   }, []);
 
-  // Startup Auth Effect (Deduplicated so getSession + onAuthStateChange never double-trigger)
+  // Startup Auth Effect (Synchronous listener to avoid Supabase JS v2 auth-lock deadlocks)
   useEffect(() => {
     let active = true;
 
-    supabase.auth.getSession().then(async ({ data: { session: initialSession } }) => {
+    supabase.auth.getSession().then(({ data: { session: initialSession } }) => {
       if (!active) return;
       setSession(initialSession);
-      if (initialSession?.user?.id) {
-        if (checkedGateUserIdRef.current !== initialSession.user.id) {
-          await checkDeviceGate(initialSession.user.id);
-        }
-      } else {
+      if (!initialSession?.user?.id) {
         setDeviceGateChecked(true);
       }
-      if (active) setAuthLoading(false);
+      setAuthLoading(false);
     });
 
     const {
       data: { subscription },
-    } = supabase.auth.onAuthStateChange(async (event, nextSession) => {
+    } = supabase.auth.onAuthStateChange((event, nextSession) => {
       if (!active) return;
 
       if (!nextSession) {
@@ -376,25 +369,26 @@ const checkDeviceGate = useCallback(async (userId) => {
         }
         return nextSession;
       });
-
-      if (event === 'TOKEN_REFRESHED') {
-        return;
-      }
-
-      if (checkedGateUserIdRef.current !== nextSession.user.id) {
-        setDeviceGateChecked(false);
-        await checkDeviceGate(nextSession.user.id);
-      }
-      if (active) setAuthLoading(false);
+      setAuthLoading(false);
     });
 
     return () => {
       active = false;
       subscription.unsubscribe();
     };
-  }, [checkDeviceGate, resetAllAppState]);
+  }, [resetAllAppState]);
 
-  // PWA Foreground Resume: refresh JWT, reconnect Realtime socket, sync silently, check SW update
+  // Run Device Gate Check outside onAuthStateChange
+  useEffect(() => {
+    const userId = session?.user?.id;
+    if (!userId) return;
+    if (checkedGateUserIdRef.current !== userId) {
+      setDeviceGateChecked(false);
+      checkDeviceGate(userId);
+    }
+  }, [session?.user?.id, checkDeviceGate]);
+
+  // PWA Foreground Resume: refresh JWT, reconnect Realtime socket, sync silently
   useEffect(() => {
     let lastResumeAt = Date.now();
     const handleResume = async () => {
@@ -429,35 +423,64 @@ const checkDeviceGate = useCallback(async (userId) => {
     };
   }, []);
 
-  const ensureQuickList = useCallback(async (userId, currentLists) => {
-    const existingQuick = currentLists.filter((l) => l.is_quick);
-    if (existingQuick.length > 0) return currentLists;
-    if (ensuringQuickListRef.current) return currentLists;
-
-    ensuringQuickListRef.current = true;
-    try {
-      // Re-check database before inserting to prevent race duplicates across tabs/devices
-      const { data: freshCheck } = await supabase
-        .from('shopping_lists')
-        .select('*')
-        .eq('is_quick', true)
-        .limit(1);
-      if (freshCheck?.length) {
-        return upsertById(currentLists, freshCheck[0], false);
-      }
-
-      const { data, error } = await supabase
-        .from('shopping_lists')
-        .insert({ user_id: userId, name: 'Quick List', is_quick: true })
-        .select();
-      if (!error && data?.length) {
-        return upsertById(currentLists, data[0], false);
-      }
-      return currentLists;
-    } finally {
-      ensuringQuickListRef.current = false;
+  const refreshHouseholdTotals = useCallback(async () => {
+    const { data, error } = await supabase.rpc('get_household_totals');
+    if (!error && data) {
+      setHouseholdTotals(data);
     }
   }, []);
+
+  const fetchAllTransactionsPaginated = useCallback(async () => {
+    const pageSize = 1000;
+    const maxRows = 10000;
+    const all = [];
+    for (let offset = 0; offset < maxRows; offset += pageSize) {
+      const { data, error } = await supabase
+        .from('transactions')
+        .select('*')
+        .order('spent_at', { ascending: false })
+        .order('created_at', { ascending: false })
+        .range(offset, offset + pageSize - 1);
+      if (error) return { data: all.length ? all : null, error };
+      if (!data || data.length === 0) break;
+      all.push(...data);
+      if (data.length < pageSize) break;
+    }
+    return { data: all, error: null };
+  }, []);
+
+  const ensureQuickList = useCallback(
+    async (userId, currentLists, householdId = null) => {
+      const existingQuick = currentLists.filter((l) => l.is_quick);
+      if (existingQuick.length > 0) return currentLists;
+      if (ensuringQuickListRef.current) return currentLists;
+
+      ensuringQuickListRef.current = true;
+      try {
+        const { data: freshCheck } = await supabase
+          .from('shopping_lists')
+          .select('*')
+          .eq('is_quick', true)
+          .limit(1);
+        if (freshCheck?.length) {
+          return upsertById(currentLists, freshCheck[0], false);
+        }
+
+        const { data, error } = await insertWithHouseholdFallback(
+          'shopping_lists',
+          { user_id: userId, name: 'Quick List', is_quick: true },
+          householdId
+        );
+        if (!error && data) {
+          return upsertById(currentLists, data, false);
+        }
+        return currentLists;
+      } finally {
+        ensuringQuickListRef.current = false;
+      }
+    },
+    [insertWithHouseholdFallback]
+  );
 
   const fetchAllData = useCallback(
     async ({ silent = false } = {}) => {
@@ -469,82 +492,124 @@ const checkDeviceGate = useCallback(async (userId) => {
       if (!silent) setLoadingData(true);
 
       try {
-        const [mRes, cRes, tRes, bRes, dRes, slRes, siRes, recRes, vRes] = await Promise.all([
+        const [
+          mRes,
+          cRes,
+          tRes,
+          bRes,
+          dRes,
+          mmRes,
+          slRes,
+          siRes,
+          recRes,
+          vRes,
+          devRes,
+          totalsRes,
+        ] = await Promise.all([
           supabase.from('household_members').select('*'),
           supabase.from('categories').select('*').order('name'),
-          supabase
-            .from('transactions')
-            .select('*')
-            .order('spent_at', { ascending: false })
-            .order('created_at', { ascending: false }),
+          fetchAllTransactionsPaginated(),
           supabase.from('recurring_bills').select('*').order('due_day', { ascending: true }),
           supabase
             .from('maaser_donations')
             .select('*')
             .order('donated_at', { ascending: false })
             .order('created_at', { ascending: false }),
+          supabase
+            .from('maaser_manual_entries')
+            .select('*')
+            .order('entry_date', { ascending: false })
+            .order('created_at', { ascending: false }),
           supabase.from('shopping_lists').select('*').order('created_at', { ascending: true }),
           supabase.from('shopping_items').select('*').order('created_at', { ascending: true }),
           supabase.from('recipes').select('*').order('created_at', { ascending: false }),
           supabase.from('vault_items').select('*').order('created_at', { ascending: false }),
+          supabase
+            .from('webauthn_credentials')
+            .select('id, credential_id, device_label, created_at')
+            .order('created_at', { ascending: true }),
+          supabase.rpc('get_household_totals'),
         ]);
 
-        // Re-check device gate from vault_items before committing any sensitive state
-        if (!vRes.error && vRes.data) {
-          const devRow = vRes.data.find((r) => r.category === '__DEVICES__');
-          setDeviceRegistryRow(devRow || null);
-          const list = Array.isArray(devRow?.encrypted_payload?.devices)
-            ? devRow.encrypted_payload.devices
-            : [];
+        const resolvedHouseholdId =
+          mRes.data?.find((m) => m.user_id === userId)?.household_id ||
+          mRes.data?.[0]?.household_id ||
+          cRes.data?.[0]?.household_id ||
+          null;
+
+        if (!devRes.error && devRes.data) {
+          setRegisteredDevices(devRes.data);
           const savedCredId = localStorage.getItem('balanceos_device_cred_id');
-          if (list.length > 0 && (!savedCredId || !list.some((d) => d.id === savedCredId))) {
+          if (
+            devRes.data.length > 0 &&
+            (!savedCredId || !devRes.data.some((d) => d.credential_id === savedCredId))
+          ) {
             setPasskeyRequired(true);
             return;
           }
+        }
+
+        if (!vRes.error && vRes.data) {
           setVaultRows(vRes.data);
+        }
 
-          // Sync Manual Ma'aser entries from Supabase (and migrate any legacy localStorage items once)
-          const manualRow = vRes.data.find((r) => r.category === '__MAASER_MANUAL__');
-          setManualMaaserRow(manualRow || null);
-          const cloudManual = Array.isArray(manualRow?.encrypted_payload?.entries)
-            ? manualRow.encrypted_payload.entries
-            : [];
+        if (!totalsRes.error && totalsRes.data) {
+          setHouseholdTotals(totalsRes.data);
+        }
 
-          let localLegacy = [];
-          try {
-            localLegacy = JSON.parse(localStorage.getItem('balanceos_manual_maaser') || '[]');
-          } catch {
-            localLegacy = [];
-          }
+        // Load Manual Ma'aser entries + safely migrate any legacy localStorage / vault_items entries
+        let currentManual = !mmRes.error && mmRes.data ? mmRes.data : [];
+        let legacyLocal = [];
+        try {
+          legacyLocal = JSON.parse(localStorage.getItem('balanceos_manual_maaser') || '[]');
+        } catch {
+          legacyLocal = [];
+        }
+        const legacyVaultRow = vRes.data?.find((r) => r.category === '__MAASER_MANUAL__');
+        const legacyVaultEntries = Array.isArray(legacyVaultRow?.encrypted_payload?.entries)
+          ? legacyVaultRow.encrypted_payload.entries
+          : [];
 
-          if (Array.isArray(localLegacy) && localLegacy.length > 0) {
-            const seenIds = new Set(cloudManual.map((e) => e.id));
-            const merged = [...cloudManual, ...localLegacy.filter((e) => !seenIds.has(e.id))];
-            setManualMaaserEntries(merged);
-            localStorage.removeItem('balanceos_manual_maaser');
-            if (manualRow?.id) {
-              await supabase
-                .from('vault_items')
-                .update({ encrypted_payload: { entries: merged } })
-                .eq('id', manualRow.id);
-            } else {
-              const { data: createdManual } = await supabase
-                .from('vault_items')
-                .insert({
-                  user_id: userId,
-                  category: '__MAASER_MANUAL__',
-                  title: 'Manual Maaser Entries',
-                  encrypted_payload: { entries: merged },
-                  photos: [],
-                })
-                .select()
-                .single();
-              if (createdManual) setManualMaaserRow(createdManual);
+        const legacyAll = [
+          ...(Array.isArray(legacyLocal) ? legacyLocal : []),
+          ...legacyVaultEntries,
+        ];
+
+        if (legacyAll.length > 0) {
+          const existingIds = new Set(currentManual.map((e) => e.id));
+          const toMigrate = legacyAll
+            .filter((e) => e && sanitizeAmount(e.amount) > 0 && (!e.id || !existingIds.has(e.id)))
+            .map((e) => ({
+              id: e.id || crypto.randomUUID(),
+              user_id: userId,
+              household_id: resolvedHouseholdId,
+              amount: sanitizeAmount(e.amount),
+              note: String(e.note || "Manual Ma'aser").slice(0, 200),
+              entry_date: String(e.entry_date || e.date || toLocalDateStr(new Date())).slice(0, 10),
+            }));
+
+          if (toMigrate.length > 0) {
+            const { data: migrated, error: migErr } = await supabase
+              .from('maaser_manual_entries')
+              .upsert(toMigrate, { onConflict: 'id' })
+              .select();
+            if (!migErr) {
+              if (Array.isArray(migrated)) {
+                for (const row of migrated) {
+                  currentManual = upsertById(currentManual, row, true);
+                }
+              }
+              localStorage.removeItem('balanceos_manual_maaser');
+              if (legacyVaultRow?.id) {
+                await supabase.from('vault_items').delete().eq('id', legacyVaultRow.id);
+              }
+              refreshHouseholdTotals();
             }
           } else {
-            setManualMaaserEntries(cloudManual);
+            localStorage.removeItem('balanceos_manual_maaser');
           }
         }
+        setManualMaaserEntries(currentManual);
 
         if (mRes.data) setMembers(mRes.data);
         if (cRes.data) {
@@ -562,22 +627,12 @@ const checkDeviceGate = useCallback(async (userId) => {
         }
         if (tRes.data) setTransactions(tRes.data);
         if (bRes.data) setBills(bRes.data);
-
-        if (!dRes.error && dRes.data) {
-          setDonations(dRes.data);
-        } else {
-          try {
-            const cached = JSON.parse(localStorage.getItem('balanceos_maaser_donations') || '[]');
-            setDonations(cached);
-          } catch {
-            setDonations([]);
-          }
-        }
+        if (!dRes.error && dRes.data) setDonations(dRes.data);
 
         if (!slRes.error && slRes.data) {
-          const listsWithQuick = await ensureQuickList(userId, slRes.data);
+          const listsWithQuick = await ensureQuickList(userId, slRes.data, resolvedHouseholdId);
           setShoppingLists(listsWithQuick);
-         
+
           const firstCustom = listsWithQuick.find((l) => !l.is_quick);
           if (firstCustom) {
             setSelectedListId((prev) =>
@@ -595,7 +650,12 @@ const checkDeviceGate = useCallback(async (userId) => {
         if (!silent) setLoadingData(false);
       }
     },
-    [session?.user?.id, ensureQuickList]
+    [
+      session?.user?.id,
+      ensureQuickList,
+      fetchAllTransactionsPaginated,
+      refreshHouseholdTotals,
+    ]
   );
 
   // Initial Data Fetch (runs strictly AFTER deviceGateChecked === true && !passkeyRequired)
@@ -607,7 +667,7 @@ const checkDeviceGate = useCallback(async (userId) => {
     fetchAllData({ silent: false });
   }, [session?.user?.id, deviceGateChecked, passkeyRequired, fetchAllData]);
 
-  // Incremental Realtime Subscription (keyed on user.id, never the full session object)
+  // Incremental Realtime Subscription
   useEffect(() => {
     const userId = session?.user?.id;
     if (!userId || !deviceGateChecked || passkeyRequired) return;
@@ -624,17 +684,27 @@ const checkDeviceGate = useCallback(async (userId) => {
 
     const channel = supabase
       .channel(`household-sync-${userId}-${realtimeReconnectKey}`)
-      .on('postgres_changes', { event: '*', schema: 'public', table: 'transactions' }, (p) =>
-        applyTableChange(setTransactions, p, true)
-      )
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'transactions' }, (p) => {
+        applyTableChange(setTransactions, p, true);
+        refreshHouseholdTotals();
+      })
       .on('postgres_changes', { event: '*', schema: 'public', table: 'recurring_bills' }, (p) =>
         applyTableChange(setBills, p, false)
       )
       .on('postgres_changes', { event: '*', schema: 'public', table: 'categories' }, (p) =>
         applyTableChange(setCategories, p, false)
       )
-      .on('postgres_changes', { event: '*', schema: 'public', table: 'maaser_donations' }, (p) =>
-        applyTableChange(setDonations, p, true)
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'maaser_donations' }, (p) => {
+        applyTableChange(setDonations, p, true);
+        refreshHouseholdTotals();
+      })
+      .on(
+        'postgres_changes',
+        { event: '*', schema: 'public', table: 'maaser_manual_entries' },
+        (p) => {
+          applyTableChange(setManualMaaserEntries, p, true);
+          refreshHouseholdTotals();
+        }
       )
       .on('postgres_changes', { event: '*', schema: 'public', table: 'shopping_lists' }, (p) =>
         applyTableChange(setShoppingLists, p, false)
@@ -645,27 +715,27 @@ const checkDeviceGate = useCallback(async (userId) => {
       .on('postgres_changes', { event: '*', schema: 'public', table: 'recipes' }, (p) =>
         applyTableChange(setRecipes, p, true)
       )
-      .on('postgres_changes', { event: '*', schema: 'public', table: 'vault_items' }, (p) => {
-        applyTableChange(setVaultRows, p, true);
-        if (p.new?.category === '__DEVICES__') {
-          setDeviceRegistryRow(p.new);
-          const list = Array.isArray(p.new?.encrypted_payload?.devices)
-            ? p.new.encrypted_payload.devices
-            : [];
-          const savedCredId = localStorage.getItem('balanceos_device_cred_id');
-          if (list.length > 0 && (!savedCredId || !list.some((d) => d.id === savedCredId))) {
-            setPasskeyRequired(true);
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'vault_items' }, (p) =>
+        applyTableChange(setVaultRows, p, true)
+      )
+      .on(
+        'postgres_changes',
+        { event: '*', schema: 'public', table: 'webauthn_credentials' },
+        (p) => {
+          if (p.eventType === 'INSERT' && p.new) {
+            setRegisteredDevices((prev) => upsertById(prev, p.new, false));
+          } else if (p.eventType === 'DELETE' && p.old?.id) {
+            setRegisteredDevices((prev) => {
+              const next = prev.filter((row) => row.id !== p.old.id);
+              const savedCredId = localStorage.getItem('balanceos_device_cred_id');
+              if (next.length > 0 && (!savedCredId || !next.some((d) => d.credential_id === savedCredId))) {
+                setPasskeyRequired(true);
+              }
+              return next;
+            });
           }
         }
-        if (p.new?.category === '__MAASER_MANUAL__') {
-          setManualMaaserRow(p.new);
-          setManualMaaserEntries(
-            Array.isArray(p.new?.encrypted_payload?.entries)
-              ? p.new.encrypted_payload.entries
-              : []
-          );
-        }
-      })
+      )
       .subscribe((status) => {
         if (status === 'SUBSCRIBED' && realtimeReconnectKey > 0) {
           fetchAllData({ silent: true });
@@ -675,7 +745,14 @@ const checkDeviceGate = useCallback(async (userId) => {
     return () => {
       supabase.removeChannel(channel);
     };
-  }, [session?.user?.id, deviceGateChecked, passkeyRequired, realtimeReconnectKey, fetchAllData]);
+  }, [
+    session?.user?.id,
+    deviceGateChecked,
+    passkeyRequired,
+    realtimeReconnectKey,
+    fetchAllData,
+    refreshHouseholdTotals,
+  ]);
 
   const myMember = useMemo(
     () => members.find((m) => m.user_id === session?.user?.id) || members[0],
@@ -691,19 +768,26 @@ const checkDeviceGate = useCallback(async (userId) => {
     [myMember, categories, transactions]
   );
 
-  // Maasrot Calculations (Safe numeric coercion & validated positive income filter)
+  // Maasrot Calculations (Uses exact server-side totals from get_household_totals when available)
   const maaserStats = useMemo(() => {
-    const validIncomes = transactions.filter(
-      (t) => t.type === 'income' && sanitizeAmount(t.amount) > 0
-    );
-    const totalIncome = validIncomes.reduce((s, t) => s + sanitizeAmount(t.amount), 0);
+    const totalIncome = householdTotals
+      ? Math.max(0, sanitizeAmount(householdTotals.total_income))
+      : transactions
+          .filter((t) => t.type === 'income' && sanitizeAmount(t.amount) > 0)
+          .reduce((s, t) => s + sanitizeAmount(t.amount), 0);
+
     const incomeMaaser = Math.round(totalIncome * 0.1 * 100) / 100;
-    const manualMaaserTotal = manualMaaserEntries.reduce(
-      (s, m) => s + Math.max(0, sanitizeAmount(m.amount)),
-      0
-    );
+
+    const manualMaaserTotal = householdTotals
+      ? Math.max(0, sanitizeAmount(householdTotals.total_manual_maaser))
+      : manualMaaserEntries.reduce((s, m) => s + Math.max(0, sanitizeAmount(m.amount)), 0);
+
     const maaserRequired = Math.round((incomeMaaser + manualMaaserTotal) * 100) / 100;
-    const totalGiven = donations.reduce((s, d) => s + Math.max(0, sanitizeAmount(d.amount)), 0);
+
+    const totalGiven = householdTotals
+      ? Math.max(0, sanitizeAmount(householdTotals.total_donations))
+      : donations.reduce((s, d) => s + Math.max(0, sanitizeAmount(d.amount)), 0);
+
     const diff = Math.round((maaserRequired - totalGiven) * 100) / 100;
 
     return {
@@ -714,7 +798,7 @@ const checkDeviceGate = useCallback(async (userId) => {
       remainingToGive: Math.max(0, diff),
       extraCredit: diff < 0 ? Math.abs(diff) : 0,
     };
-  }, [transactions, donations, manualMaaserEntries]);
+  }, [householdTotals, transactions, donations, manualMaaserEntries]);
 
   const filteredMaaserDonations = useMemo(() => {
     return donations.filter((d) => {
@@ -731,7 +815,11 @@ const checkDeviceGate = useCallback(async (userId) => {
   );
 
   const handleExportMaaserExcel = () => {
-    const escapeCSV = (val) => `"${String(val ?? '').replace(/"/g, '""')}"`;
+    const escapeCSV = (val) => {
+      const str = String(val ?? '');
+      const safe = /^[=+\-@\t\r]/.test(str) ? `'${str}` : str;
+      return `"${safe.replace(/"/g, '""')}"`;
+    };
     const headers = ['Date', 'Recipient', 'Amount (ILS)'];
     const rows = donations.map((d) => [
       escapeCSV(String(d.donated_at || '').slice(0, 10)),
@@ -755,75 +843,70 @@ const checkDeviceGate = useCallback(async (userId) => {
     setTimeout(() => URL.revokeObjectURL(url), 5000);
   };
 
-  // Synced Manual Ma'aser Entries across all devices via Supabase
-  const persistManualMaaserToCloud = async (nextEntries) => {
-    if (!session?.user?.id) return;
-    if (manualMaaserRow?.id) {
-      const { data, error } = await supabase
-        .from('vault_items')
-        .update({ encrypted_payload: { entries: nextEntries } })
-        .eq('id', manualMaaserRow.id)
-        .select()
-        .single();
-      if (error) throw error;
-      if (data) setManualMaaserRow(data);
-    } else {
-      const { data, error } = await supabase
-        .from('vault_items')
-        .insert({
-          user_id: session.user.id,
-          category: '__MAASER_MANUAL__',
-          title: 'Manual Maaser Entries',
-          encrypted_payload: { entries: nextEntries },
-          photos: [],
-        })
-        .select()
-        .single();
-      if (error) throw error;
-      if (data) setManualMaaserRow(data);
-    }
-  };
-
+  // Dedicated Row-per-Entry Manual Ma'aser Operations (Eliminates JSON overwrite race)
   const handleAddManualMaaser = async (e) => {
     e.preventDefault();
     const cleanAmt = sanitizeAmount(manualMaaserAmount);
-    if (cleanAmt <= 0 || savingManualMaaser) return;
+    if (cleanAmt <= 0 || savingManualMaaser || !session?.user?.id) return;
 
     setSavingManualMaaser(true);
     setMaaserError('');
-    const previous = manualMaaserEntries;
-    const entry = {
-      id: crypto.randomUUID(),
+    const tempId = crypto.randomUUID();
+    const payload = {
+      id: tempId,
+      user_id: session.user.id,
       amount: cleanAmt,
-      date: manualMaaserDate || toLocalDateStr(new Date()),
+      entry_date: manualMaaserDate || toLocalDateStr(new Date()),
       note: manualMaaserNote.trim() || "Manual Ma'aser",
     };
-    const next = [entry, ...manualMaaserEntries];
-    setManualMaaserEntries(next);
+
+    const previous = manualMaaserEntries;
+    setManualMaaserEntries((prev) =>
+      upsertById(prev, { ...payload, created_at: new Date().toISOString() }, true)
+    );
     setManualMaaserAmount('');
     setManualMaaserNote('');
     setShowManualMaaserModal(false);
 
     try {
-      await persistManualMaaserToCloud(next);
+      const { data, error } = await insertWithHouseholdFallback(
+        'maaser_manual_entries',
+        payload,
+        activeHouseholdId
+      );
+      if (error) throw error;
+      if (data) {
+        setManualMaaserEntries((prev) => upsertById(prev, data, true));
+      }
+      refreshHouseholdTotals();
     } catch (err) {
       setManualMaaserEntries(previous);
-      setMaaserError(`Could not sync manual Ma'aser entry: ${err.message}`);
+      setMaaserError(`Could not save manual Ma'aser entry: ${err.message}`);
     } finally {
       setSavingManualMaaser(false);
     }
   };
 
   const handleDeleteManualMaaser = async (id) => {
+    if (deletingManualIds[id]) return;
+    setDeletingManualIds((prev) => ({ ...prev, [id]: true }));
     const previous = manualMaaserEntries;
-    const next = manualMaaserEntries.filter((m) => m.id !== id);
-    setManualMaaserEntries(next);
+    setManualMaaserEntries((prev) => prev.filter((m) => m.id !== id));
     setMaaserError('');
+
     try {
-      await persistManualMaaserToCloud(next);
+      const { error } = await supabase.from('maaser_manual_entries').delete().eq('id', id);
+      if (error) throw error;
+      refreshHouseholdTotals();
     } catch (err) {
       setManualMaaserEntries(previous);
       setMaaserError(`Could not delete manual Ma'aser entry: ${err.message}`);
+    } finally {
+      setDeletingManualIds((prev) => {
+        const next = { ...prev };
+        delete next[id];
+        return next;
+      });
     }
   };
 
@@ -864,6 +947,7 @@ const checkDeviceGate = useCallback(async (userId) => {
         setMaaserError(`Could not save donation to database: ${error.message}`);
       } else if (data) {
         setDonations((prev) => upsertById(prev, data, true));
+        refreshHouseholdTotals();
       }
     } finally {
       setSavingDonation(false);
@@ -871,14 +955,26 @@ const checkDeviceGate = useCallback(async (userId) => {
   };
 
   const handleDeleteDonation = async (id) => {
+    if (deletingDonationIds[id]) return;
+    setDeletingDonationIds((prev) => ({ ...prev, [id]: true }));
     const previous = donations;
     setDonations((prev) => prev.filter((d) => d.id !== id));
     setMaaserError('');
 
-    const { error } = await supabase.from('maaser_donations').delete().eq('id', id);
-    if (error) {
-      setDonations(previous);
-      setMaaserError(`Could not delete donation: ${error.message}`);
+    try {
+      const { error } = await supabase.from('maaser_donations').delete().eq('id', id);
+      if (error) {
+        setDonations(previous);
+        setMaaserError(`Could not delete donation: ${error.message}`);
+      } else {
+        refreshHouseholdTotals();
+      }
+    } finally {
+      setDeletingDonationIds((prev) => {
+        const next = { ...prev };
+        delete next[id];
+        return next;
+      });
     }
   };
 
@@ -1008,7 +1104,7 @@ const checkDeviceGate = useCallback(async (userId) => {
     }
   };
 
-const handleDeleteCategory = async (id) => {
+  const handleDeleteCategory = async (id) => {
     setCatError('');
     try {
       const { error: txUnlinkErr } = await supabase
@@ -1021,7 +1117,10 @@ const handleDeleteCategory = async (id) => {
         .from('recurring_bills')
         .update({ category_id: null })
         .eq('category_id', id);
-if (billUnlinkErr && billUnlinkErr.code !== '42P01' && billUnlinkErr.code !== '42703') throw billUnlinkErr;
+      if (billUnlinkErr && billUnlinkErr.code !== '42P01' && billUnlinkErr.code !== '42703') {
+        throw billUnlinkErr;
+      }
+
       const { error: delErr } = await supabase.from('categories').delete().eq('id', id);
       if (delErr) throw delErr;
 
@@ -1033,7 +1132,9 @@ if (billUnlinkErr && billUnlinkErr.code !== '42P01' && billUnlinkErr.code !== '4
     } catch (err) {
       setCatError(err.message || 'Could not delete category.');
     }
-  };  const handleLogin = async (e) => {
+  };
+
+  const handleLogin = async (e) => {
     e.preventDefault();
     setAuthError('');
     const { error } = await supabase.auth.signInWithPassword({
@@ -1052,7 +1153,7 @@ if (billUnlinkErr && billUnlinkErr.code !== '42P01' && billUnlinkErr.code !== '4
     await supabase.auth.signOut();
   };
 
-  // Native Browser WebAuthn Verification & Enrollment (Supports Hybrid QR Passkeys + Safe rpId)
+  // Server-Verified WebAuthn Verification & Enrollment (Supports Hybrid QR Passkeys)
   const handleVerifyPasskey = async () => {
     if (!registeredDevices.length || passkeyVerifying) return;
     setPasskeyVerifying(true);
@@ -1062,14 +1163,24 @@ if (billUnlinkErr && billUnlinkErr.code !== '42P01' && billUnlinkErr.code !== '4
         throw new Error('Passkeys are not supported in this browser.');
       }
 
-      // Omit platform-only transport restriction so hybrid QR-code passkey approval works on 4th devices
+      // 1. Request a single-use cryptographic challenge from the server
+      const { data: chalData, error: chalErr } = await supabase.functions.invoke(
+        'ai-finance-assistant',
+        {
+          body: { mode: 'webauthn_challenge', purpose: 'authenticate' },
+        }
+      );
+      if (chalErr || !chalData?.challenge || !chalData?.challengeId) {
+        throw new Error(chalErr?.message || chalData?.error || 'Could not start passkey challenge.');
+      }
+
       const allowCredentials = registeredDevices.map((d) => ({
         type: 'public-key',
-        id: base64ToBuf(d.id),
+        id: base64ToBuf(d.credential_id),
       }));
 
       const publicKeyOptions = {
-        challenge: window.crypto.getRandomValues(new Uint8Array(32)),
+        challenge: base64ToBuf(chalData.challenge),
         allowCredentials,
         userVerification: 'required',
         timeout: 60000,
@@ -1082,9 +1193,32 @@ if (billUnlinkErr && billUnlinkErr.code !== '42P01' && billUnlinkErr.code !== '4
         publicKey: publicKeyOptions,
       });
 
-      if (assertion?.rawId) {
-        localStorage.setItem('balanceos_device_cred_id', bufToBase64(assertion.rawId));
+      if (!assertion?.rawId || !assertion?.response) {
+        throw new Error('No passkey response received.');
       }
+
+      const credB64 = bufToBase64(assertion.rawId);
+
+      // 2. Verify ECDSA/RSA signature & challenge server-side
+      const { data: verifyData, error: verifyErr } = await supabase.functions.invoke(
+        'ai-finance-assistant',
+        {
+          body: {
+            mode: 'webauthn_verify',
+            challengeId: chalData.challengeId,
+            credentialId: credB64,
+            authenticatorData: bufToBase64(assertion.response.authenticatorData),
+            clientDataJSON: bufToBase64(assertion.response.clientDataJSON),
+            signature: bufToBase64(assertion.response.signature),
+          },
+        }
+      );
+
+      if (verifyErr || !verifyData?.verified) {
+        throw new Error(verifyErr?.message || verifyData?.error || 'Passkey signature rejected.');
+      }
+
+      localStorage.setItem('balanceos_device_cred_id', credB64);
       setPasskeyRequired(false);
     } catch (err) {
       setPasskeyError(
@@ -1114,7 +1248,7 @@ if (billUnlinkErr && billUnlinkErr.code !== '42P01' && billUnlinkErr.code !== '4
       const uniqueUserId = window.crypto.getRandomValues(new Uint8Array(16));
       const excludeCredentials = registeredDevices.map((d) => ({
         type: 'public-key',
-        id: base64ToBuf(d.id),
+        id: base64ToBuf(d.credential_id),
       }));
 
       const rpConfig = { name: 'BalanceOS' };
@@ -1146,40 +1280,33 @@ if (billUnlinkErr && billUnlinkErr.code !== '42P01' && billUnlinkErr.code !== '4
       });
 
       if (!credential) throw new Error('Passkey creation was canceled.');
-
-      const credB64 = bufToBase64(credential.rawId);
-      const newEntry = {
-        id: credB64,
-        name: label,
-        createdAt: new Date().toISOString(),
-      };
-      const updatedList = [...registeredDevices, newEntry];
-
-      if (deviceRegistryRow?.id) {
-        const { data, error } = await supabase
-          .from('vault_items')
-          .update({ encrypted_payload: { devices: updatedList } })
-          .eq('id', deviceRegistryRow.id)
-          .select()
-          .single();
-        if (error) throw error;
-        setDeviceRegistryRow(data);
-      } else {
-        const { data, error } = await supabase
-          .from('vault_items')
-          .insert({
-            user_id: session.user.id,
-            category: '__DEVICES__',
-            title: 'Approved Devices',
-            encrypted_payload: { devices: updatedList },
-            photos: [],
-          })
-          .select()
-          .single();
-        if (error) throw error;
-        setDeviceRegistryRow(data);
+      if (typeof credential.response?.getPublicKey !== 'function') {
+        throw new Error('Please update your browser to register a hardware passkey.');
       }
 
+      const spkiBuffer = credential.response.getPublicKey();
+      if (!spkiBuffer) {
+        throw new Error('Could not export device public key.');
+      }
+
+      const credB64 = bufToBase64(credential.rawId);
+      const publicKeyB64 = bufToBase64(spkiBuffer);
+
+      const { data, error } = await supabase
+        .from('webauthn_credentials')
+        .insert({
+          user_id: session.user.id,
+          household_id: activeHouseholdId,
+          credential_id: credB64,
+          public_key: publicKeyB64,
+          device_label: label,
+        })
+        .select('id, credential_id, device_label, created_at')
+        .single();
+
+      if (error) throw error;
+
+      setRegisteredDevices((prev) => upsertById(prev, data, false));
       localStorage.setItem('balanceos_device_cred_id', credB64);
       setNewDeviceName('');
       setDeviceStatusMsg(`${label} registered.`);
@@ -1202,20 +1329,13 @@ if (billUnlinkErr && billUnlinkErr.code !== '42P01' && billUnlinkErr.code !== '4
     }
   };
 
-  const handleRemoveDevicePasskey = async (credId) => {
-    if (!deviceRegistryRow?.id) return;
+  const handleRemoveDevicePasskey = async (rowId, credId) => {
     setDeviceStatusMsg('');
-    const updatedList = registeredDevices.filter((d) => d.id !== credId);
-    const { data, error } = await supabase
-      .from('vault_items')
-      .update({ encrypted_payload: { devices: updatedList } })
-      .eq('id', deviceRegistryRow.id)
-      .select()
-      .single();
+    const { error } = await supabase.from('webauthn_credentials').delete().eq('id', rowId);
     if (error) {
       setDeviceStatusMsg(error.message);
     } else {
-      setDeviceRegistryRow(data);
+      setRegisteredDevices((prev) => prev.filter((d) => d.id !== rowId));
       if (localStorage.getItem('balanceos_device_cred_id') === credId) {
         localStorage.removeItem('balanceos_device_cred_id');
       }
@@ -1299,6 +1419,7 @@ if (billUnlinkErr && billUnlinkErr.code !== '42P01' && billUnlinkErr.code !== '4
         setSyncError(`Transaction failed to save: ${error.message}`);
       } else if (data) {
         setTransactions((prev) => upsertById(prev, data, true));
+        refreshHouseholdTotals();
       }
     } finally {
       setSubmittingTx(false);
@@ -1317,6 +1438,8 @@ if (billUnlinkErr && billUnlinkErr.code !== '42P01' && billUnlinkErr.code !== '4
       if (error) {
         setTransactions(previous);
         setSyncError(`Could not delete transaction: ${error.message}`);
+      } else {
+        refreshHouseholdTotals();
       }
     } finally {
       setDeletingTxIds((prev) => {
@@ -1403,7 +1526,6 @@ if (billUnlinkErr && billUnlinkErr.code !== '42P01' && billUnlinkErr.code !== '4
     );
 
     try {
-      // Atomic cycle guard so two devices cannot double-pay the same YYYY-MM cycle
       let query = supabase
         .from('recurring_bills')
         .update({ last_paid_month: nextVal })
@@ -1420,7 +1542,6 @@ if (billUnlinkErr && billUnlinkErr.code !== '42P01' && billUnlinkErr.code !== '4
         setBills(previous);
         setSyncError(`Could not update bill status: ${error.message}`);
       } else if (!data || data.length === 0) {
-        // Another device already toggled this bill for the current cycle; sync silently
         await fetchAllData({ silent: true });
       }
     } finally {
@@ -1432,7 +1553,7 @@ if (billUnlinkErr && billUnlinkErr.code !== '42P01' && billUnlinkErr.code !== '4
     }
   };
 
-  // Shopping List Operations (Deterministic created_at sort + Optimistic adds + Batch deletes)
+  // Shopping List Operations
   const sortShoppingItemsDeterministically = useCallback((items) => {
     return [...items].sort((a, b) => {
       const ca = String(a.created_at || '');
@@ -1559,14 +1680,15 @@ if (billUnlinkErr && billUnlinkErr.code !== '42P01' && billUnlinkErr.code !== '4
     setCreatingList(true);
     setSyncError('');
     try {
-      const { data, error } = await supabase
-        .from('shopping_lists')
-        .insert({ user_id: session.user.id, name: newListNameInput.trim(), is_quick: false })
-        .select();
+      const { data, error } = await insertWithHouseholdFallback(
+        'shopping_lists',
+        { user_id: session.user.id, name: newListNameInput.trim(), is_quick: false },
+        activeHouseholdId
+      );
       if (error) throw error;
-      if (data?.length) {
-        setShoppingLists((prev) => upsertById(prev, data[0], false));
-        setSelectedListId(data[0].id);
+      if (data) {
+        setShoppingLists((prev) => upsertById(prev, data, false));
+        setSelectedListId(data.id);
         setNewListNameInput('');
       }
     } catch (err) {
@@ -1756,104 +1878,133 @@ if (billUnlinkErr && billUnlinkErr.code !== '42P01' && billUnlinkErr.code !== '4
   }, [analytics.spendLessOn, cutSliders]);
 
   // Global AI Controller (Completely Isolated from Vault, Compact Pre-Computed Context)
- // Global AI Controller (Completely Isolated from Vault, Compact Pre-Computed Context)
-  const handleSendChat = async (promptText, imagePayload = null) => {
-    const text = (promptText ?? chatInput).trim();
-    if ((!text && !imagePayload) || chatLoading) return;
-    const currentHistory = [...messagesRef.current].slice(-12);
-    setChatInput('');
-    setMessages((prev) => [
-      ...prev,
-      { role: 'user', text: imagePayload ? `📷 Receipt photo${text ? `: ${text}` : ''}` : text },
-    ]);
-    setChatLoading(true);
+  const handleSendChat = useCallback(
+    async (promptText, imagePayload = null) => {
+      const text = (promptText ?? chatInput).trim();
+      if ((!text && !imagePayload) || chatLoading) return;
+      const currentHistory = [...messagesRef.current].slice(-12);
+      setChatInput('');
+      setMessages((prev) => [
+        ...prev,
+        { role: 'user', text: imagePayload ? `📷 Receipt photo${text ? `: ${text}` : ''}` : text },
+      ]);
+      setChatLoading(true);
 
-    try {
+      try {
         const shopMatch = text.match(
-        /^add\s+(.+?)\s+(?:to|on)\s+(?:the\s+|my\s+)?(?:quick|shopping)\s+list$/i
-      );
-      if (shopMatch) {
-        const items = shopMatch[1]
-          .split(/,|\band\b/i)
-          .map((s) => s.trim())
-          .filter(Boolean);
+          /^add\s+(.+?)\s+(?:to|on)\s+(?:the\s+|my\s+)?(?:quick|shopping)\s+list$/i
+        );
+        if (shopMatch && !imagePayload) {
+          const items = shopMatch[1]
+            .split(/,|\band\b/i)
+            .map((s) => s.trim())
+            .filter(Boolean);
 
-        let targetQuick = quickList;
-        if (!targetQuick && session?.user?.id) {
-          const updated = await ensureQuickList(session.user.id, shoppingLists);
-          setShoppingLists(updated);
-          targetQuick = updated.find((l) => l.is_quick);
-        }
+          let targetQuick = quickList;
+          if (!targetQuick && session?.user?.id) {
+            const updated = await ensureQuickList(
+              session.user.id,
+              shoppingLists,
+              activeHouseholdId
+            );
+            setShoppingLists(updated);
+            targetQuick = updated.find((l) => l.is_quick);
+          }
 
-        if (!targetQuick) {
+          if (!targetQuick) {
+            setMessages((prev) => [
+              ...prev,
+              { role: 'assistant', text: 'Could not find or create Quick List right now.' },
+            ]);
+            return;
+          }
+
+          const ok = await addShoppingItemsBatch(targetQuick.id, items);
           setMessages((prev) => [
             ...prev,
-            { role: 'assistant', text: 'Could not find or create Quick List right now.' },
+            {
+              role: 'assistant',
+              text: ok
+                ? `Added ${items.join(', ')} to Quick List.`
+                : 'Failed to save items to Quick List. Please try again.',
+            },
           ]);
           return;
         }
 
-        const ok = await addShoppingItemsBatch(targetQuick.id, items);
-        if (ok) {
-          setMessages((prev) => [
-            ...prev,
-            { role: 'assistant', text: `Added ${items.join(', ')} to Quick List.` },
-          ]);
-        } else {
-          setMessages((prev) => [
-            ...prev,
-            { role: 'assistant', text: 'Failed to save items to Quick List. Please try again.' },
-          ]);
+        const safeContextPage = activePage === 'vault' ? 'balance' : activePage;
+        const compactContext = {
+          activePage: safeContextPage,
+          activeTab,
+          localDate: toLocalDateStr(new Date()),
+          currentMonth: currentMonthKey(),
+          maaserStats,
+          categories: categories.map((c) => ({ id: c.id, name: c.name })),
+          monthlySummary: {
+            income: analytics.income,
+            expense: analytics.expense,
+            net: analytics.net,
+            safePerDay: analytics.safePerDay,
+            daysLeft: analytics.daysLeft,
+            dueBillsCount: analytics.dueCount,
+            unpaidBillsTotal: analytics.unpaidBills,
+          },
+          recentTransactions: transactions.slice(0, 15).map((t) => ({
+            id: t.id,
+            type: t.type,
+            amount: sanitizeAmount(t.amount),
+            note: t.note,
+            spent_at: String(t.spent_at || '').slice(0, 10),
+            category_id: t.category_id,
+          })),
+        };
+
+        const { data, error } = await supabase.functions.invoke('ai-finance-assistant', {
+          body: {
+            message: text,
+            history: currentHistory,
+            context: compactContext,
+            ...(imagePayload || {}),
+          },
+        });
+        if (error || !data?.reply) {
+          throw new Error(error?.message || data?.error || 'Function unavailable');
         }
-        return;
+        setMessages((prev) => [...prev, { role: 'assistant', text: data.reply }]);
+        if (data.mutated) {
+          fetchAllData({ silent: true });
+        }
+      } catch (err) {
+        setMessages((prev) => [
+          ...prev,
+          { role: 'assistant', text: `Could not reach Gemini backend (${err.message}).` },
+        ]);
+      } finally {
+        setChatLoading(false);
       }
+    },
+    [
+      chatInput,
+      chatLoading,
+      quickList,
+      session?.user?.id,
+      ensureQuickList,
+      shoppingLists,
+      activeHouseholdId,
+      addShoppingItemsBatch,
+      activePage,
+      activeTab,
+      maaserStats,
+      categories,
+      analytics,
+      transactions,
+      fetchAllData,
+    ]
+  );
 
-      const safeContextPage = activePage === 'vault' ? 'balance' : activePage;
-      const compactContext = {
-        activePage: safeContextPage,
-        activeTab,
-        localDate: toLocalDateStr(new Date()),
-        currentMonth: currentMonthKey(),
-        maaserStats,
-        monthlySummary: {
-          income: analytics.income,
-          expense: analytics.expense,
-          net: analytics.net,
-          safePerDay: analytics.safePerDay,
-          daysLeft: analytics.daysLeft,
-          dueBillsCount: analytics.dueCount,
-          unpaidBillsTotal: analytics.unpaidBills,
-        },
-        recentTransactions: transactions.slice(0, 15).map((t) => ({
-          id: t.id,
-          type: t.type,
-          amount: sanitizeAmount(t.amount),
-          note: t.note,
-          spent_at: String(t.spent_at || '').slice(0, 10),
-          category_id: t.category_id,
-        })),
-      };
+  const handleSendChatRef = useRef(handleSendChat);
+  handleSendChatRef.current = handleSendChat;
 
-      const { data, error } = await supabase.functions.invoke('ai-finance-assistant', {
-        body: {
-          message: text,
-          history: currentHistory,
-          context: compactContext,
-          ...(imagePayload || {}),
-        },
-      });
-      if (error || !data?.reply) throw new Error(error?.message || data?.error || 'Function unavailable');
-      setMessages((prev) => [...prev, { role: 'assistant', text: data.reply }]);
-      if (data.mutated) fetchAllData({ silent: true });
-    } catch (err) {
-      setMessages((prev) => [
-        ...prev,
-        { role: 'assistant', text: `Could not reach Gemini backend (${err.message}).` },
-      ]);
-    } finally {
-      setChatLoading(false);
-    }
-  };
   const handleChatReceiptUpload = async (e) => {
     const file = e.target.files?.[0];
     e.target.value = '';
@@ -1926,13 +2077,13 @@ if (billUnlinkErr && billUnlinkErr.code !== '42P01' && billUnlinkErr.code !== '4
       recognitionRef.current = null;
       setIsListening(false);
       const clean = finalSpoken.trim();
-      if (clean) handleSendChat(clean);
+      if (clean) handleSendChatRef.current(clean);
     };
 
     recognitionRef.current = recognition;
     recognition.start();
   };
-  
+
   if (authLoading || (session && !deviceGateChecked)) {
     return (
       <div className="min-h-[100dvh] bg-[#F6F8FA] text-slate-900 flex items-center justify-center font-medium">
@@ -2007,7 +2158,7 @@ if (billUnlinkErr && billUnlinkErr.code !== '42P01' && billUnlinkErr.code !== '4
             {passkeyVerifying ? 'Checking Device...' : 'Verify Device Passkey'}
           </button>
 
-          {registeredDevices.length ==0 && (
+          {registeredDevices.length < 3 && (
             <form
               onSubmit={handleEnrollDevicePasskey}
               className="pt-3 border-t border-slate-100 space-y-2.5 text-left"
@@ -2147,8 +2298,9 @@ if (billUnlinkErr && billUnlinkErr.code !== '42P01' && billUnlinkErr.code !== '4
         </span>
         <button
           type="button"
+          disabled={Boolean(deletingDonationIds[d.id])}
           onClick={() => handleDeleteDonation(d.id)}
-          className="p-1 rounded-lg opacity-40 hover:opacity-100 hover:text-rose-500"
+          className="p-1 rounded-lg opacity-40 hover:opacity-100 hover:text-rose-500 disabled:opacity-20"
           title="Delete donation"
         >
           <Trash2 className="w-3.5 h-3.5" />
@@ -2223,8 +2375,8 @@ if (billUnlinkErr && billUnlinkErr.code !== '42P01' && billUnlinkErr.code !== '4
                       onClick={() => {
                         setActivePage(id);
                         setListDetailOpen(false);
-setShopMode(false);
-setInCartOpen(false);
+                        setShopMode(false);
+                        setInCartOpen(false);
                         setSelectedRecipeCategory(null);
                         setExpandedRecipeId(null);
                         setRecipeSearch('');
@@ -2343,7 +2495,7 @@ setInCartOpen(false);
                 }}
                 className="w-full bg-emerald-700 hover:bg-emerald-600 text-white font-bold py-3.5 rounded-2xl text-sm shadow-md shadow-emerald-900/20 transition"
               >
-                Add Manual Ma'aser
+                Add Manual Ma&apos;aser
               </button>
 
               <form onSubmit={handleAddDonation} className={`border rounded-3xl p-5 space-y-3 ${cardBg}`}>
@@ -2439,7 +2591,7 @@ setInCartOpen(false);
             </>
           )}
 
-        {/* ================= SHOPPING LIST ================= */}
+          {/* ================= SHOPPING LIST ================= */}
           {activePage === 'shopping' && !listDetailOpen && (
             <>
               <section className={`border rounded-3xl p-5 space-y-3 ${cardBg}`}>
@@ -2469,7 +2621,11 @@ setInCartOpen(false);
                     setQuickItemInput('');
                     let target = quickList;
                     if (!target && session?.user?.id) {
-                      const updated = await ensureQuickList(session.user.id, shoppingLists);
+                      const updated = await ensureQuickList(
+                        session.user.id,
+                        shoppingLists,
+                        activeHouseholdId
+                      );
                       setShoppingLists(updated);
                       target = updated.find((l) => l.is_quick);
                     }
@@ -2588,7 +2744,7 @@ setInCartOpen(false);
             </>
           )}
 
-        {activePage === 'shopping' && listDetailOpen && (
+          {activePage === 'shopping' && listDetailOpen && (
             <section className={`border rounded-3xl p-5 space-y-4 ${cardBg}`}>
               <div className="flex items-center justify-between gap-2">
                 <div className="flex items-center gap-2 min-w-0">
@@ -3168,7 +3324,7 @@ setInCartOpen(false);
           )}
         </main>
 
-       {/* Global Floating AI Bot Widget (Hidden on Vault Page) */}
+        {/* Global Floating AI Bot Widget (Hidden on Vault Page) */}
         {activePage !== 'vault' && (
           <button
             type="button"
@@ -3238,6 +3394,7 @@ setInCartOpen(false);
                 </div>
               ))}
               {chatLoading && <p className={`text-xs ${subText}`}>Thinking...</p>}
+              <div ref={chatEndRef} />
             </div>
 
             <form
@@ -3377,10 +3534,10 @@ setInCartOpen(false);
                         darkMode ? 'bg-zinc-950 border-zinc-800' : 'bg-slate-50 border-slate-200/80'
                       }`}
                     >
-                      <span className="font-semibold truncate">{d.name || 'Registered Device'}</span>
+                      <span className="font-semibold truncate">{d.device_label || 'Registered Device'}</span>
                       <button
                         type="button"
-                        onClick={() => handleRemoveDevicePasskey(d.id)}
+                        onClick={() => handleRemoveDevicePasskey(d.id, d.credential_id)}
                         className="p-1 text-slate-400 hover:text-rose-500"
                         title="Remove device"
                       >
@@ -3481,7 +3638,7 @@ setInCartOpen(false);
               className={`w-full max-w-sm rounded-3xl p-5 border space-y-3.5 max-h-[85dvh] overflow-y-auto no-scrollbar ${cardBg}`}
             >
               <div className="flex justify-between items-center">
-                <h3 className="font-bold text-base">Add Manual Ma'aser</h3>
+                <h3 className="font-bold text-base">Add Manual Ma&apos;aser</h3>
                 <button type="button" onClick={() => setShowManualMaaserModal(false)}>
                   <X className="w-5 h-5" />
                 </button>
@@ -3546,14 +3703,17 @@ setInCartOpen(false);
                       >
                         <div className="truncate pr-2">
                           <p className="font-semibold truncate">{entry.note}</p>
-                          <p className={`text-[10px] ${subText}`}>{formatDisplayDate(entry.date)}</p>
+                          <p className={`text-[10px] ${subText}`}>
+                            {formatDisplayDate(entry.entry_date || entry.date)}
+                          </p>
                         </div>
                         <div className="flex items-center gap-2 shrink-0">
                           <span className="font-bold tabular-nums">{formatILS(entry.amount)}</span>
                           <button
                             type="button"
+                            disabled={Boolean(deletingManualIds[entry.id])}
                             onClick={() => handleDeleteManualMaaser(entry.id)}
-                            className="p-1 text-slate-400 hover:text-rose-500"
+                            className="p-1 text-slate-400 hover:text-rose-500 disabled:opacity-20"
                             title="Delete manual entry"
                           >
                             <Trash2 className="w-3.5 h-3.5" />

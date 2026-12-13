@@ -42,13 +42,41 @@ export default function VaultSection({
   setDeviceStatusMsg,
   activeHouseholdId,
 }) {
+  const lockoutStorageKey = `balanceos_vault_lockout_${session?.user?.id || 'default'}`;
+
+  const readStoredLockout = () => {
+    try {
+      const raw = localStorage.getItem(lockoutStorageKey);
+      if (!raw) return { attempts: 0, lockedUntil: 0 };
+      const parsed = JSON.parse(raw);
+      return {
+        attempts: Number(parsed?.attempts) || 0,
+        lockedUntil: Number(parsed?.lockedUntil) || 0,
+      };
+    } catch {
+      return { attempts: 0, lockedUntil: 0 };
+    }
+  };
+
+  const writeStoredLockout = (attempts, lockedUntil) => {
+    try {
+      if (!attempts && !lockedUntil) {
+        localStorage.removeItem(lockoutStorageKey);
+      } else {
+        localStorage.setItem(lockoutStorageKey, JSON.stringify({ attempts, lockedUntil }));
+      }
+    } catch {
+      // ignore storage errors
+    }
+  };
+
   const [vaultPassInput, setVaultPassInput] = useState('');
   const [vaultConfirmInput, setVaultConfirmInput] = useState('');
   const [showVaultPass, setShowVaultPass] = useState(false);
   const [vaultUnlocking, setVaultUnlocking] = useState(false);
   const [vaultError, setVaultError] = useState('');
-  const [vaultAttempts, setVaultAttempts] = useState(0);
-  const [vaultLockedUntil, setVaultLockedUntil] = useState(0);
+  const [vaultAttempts, setVaultAttempts] = useState(() => readStoredLockout().attempts);
+  const [vaultLockedUntil, setVaultLockedUntil] = useState(() => readStoredLockout().lockedUntil);
   const [lockoutSecondsLeft, setLockoutSecondsLeft] = useState(0);
   const [showVaultResetConfirm, setShowVaultResetConfirm] = useState(false);
   const [vaultResetText, setVaultResetText] = useState('');
@@ -102,10 +130,13 @@ export default function VaultSection({
     });
   };
 
-  // Live 1-second lockout countdown
   useEffect(() => {
     if (!vaultLockedUntil || Date.now() >= vaultLockedUntil) {
       setLockoutSecondsLeft(0);
+      if (vaultLockedUntil) {
+        setVaultLockedUntil(0);
+        writeStoredLockout(0, 0);
+      }
       return;
     }
     const tick = () => {
@@ -113,6 +144,7 @@ export default function VaultSection({
       setLockoutSecondsLeft(rem);
       if (rem === 0) {
         setVaultLockedUntil(0);
+        writeStoredLockout(0, 0);
         setVaultError('');
       }
     };
@@ -121,7 +153,6 @@ export default function VaultSection({
     return () => clearInterval(timer);
   }, [vaultLockedUntil]);
 
-  // Clear local UI & blob URLs whenever vaultKey is cleared or component unmounts
   useEffect(() => {
     if (!vaultKey) {
       openReqIdRef.current += 1;
@@ -239,8 +270,11 @@ export default function VaultSection({
   const handleUnlockVault = async (e) => {
     e.preventDefault();
     if (!vaultConfigRow || vaultUnlocking) return;
-    if (Date.now() < vaultLockedUntil) {
-      const rem = Math.max(1, Math.ceil((vaultLockedUntil - Date.now()) / 1000));
+    const stored = readStoredLockout();
+    const activeLockedUntil = Math.max(vaultLockedUntil, stored.lockedUntil);
+    if (Date.now() < activeLockedUntil) {
+      setVaultLockedUntil(activeLockedUntil);
+      const rem = Math.max(1, Math.ceil((activeLockedUntil - Date.now()) / 1000));
       setVaultError(`Too many wrong attempts. Locked for ${rem}s.`);
       return;
     }
@@ -255,6 +289,8 @@ export default function VaultSection({
       setVaultKey(key);
       setVaultPassInput('');
       setVaultAttempts(0);
+      setVaultLockedUntil(0);
+      writeStoredLockout(0, 0);
     } catch (err) {
       const isWrongPasscode =
         err?.name === 'OperationError' ||
@@ -264,13 +300,16 @@ export default function VaultSection({
         setVaultError(err?.message || 'Could not unlock Vault. Please try again.');
         return;
       }
-      const nextAttempts = vaultAttempts + 1;
-      setVaultAttempts(nextAttempts);
+      const nextAttempts = Math.max(vaultAttempts, stored.attempts) + 1;
       if (nextAttempts >= 5) {
-        setVaultLockedUntil(Date.now() + 60000);
+        const until = Date.now() + 60000;
+        setVaultLockedUntil(until);
         setVaultAttempts(0);
+        writeStoredLockout(0, until);
         setVaultError('Too many wrong attempts. Locked for 60s.');
       } else {
+        setVaultAttempts(nextAttempts);
+        writeStoredLockout(nextAttempts, 0);
         setVaultError('Incorrect passcode.');
       }
     } finally {
@@ -281,19 +320,35 @@ export default function VaultSection({
   const handleResetVaultCompletely = async () => {
     if (vaultResetText.trim().toUpperCase() !== 'RESET' || !session?.user) return;
     try {
-      const rowsToClear = vaultRows.filter((r) => r.category !== '__DEVICES__' && r.category !== '__MAASER_MANUAL__');
+      const { data: freshRows, error: fetchErr } = await supabase
+        .from('vault_items')
+        .select('id, category, photos');
+      if (fetchErr) throw fetchErr;
+
+      const sourceRows = Array.isArray(freshRows) ? freshRows : vaultRows;
+      const rowsToClear = sourceRows.filter(
+        (r) => r.category !== '__DEVICES__' && r.category !== '__MAASER_MANUAL__'
+      );
       const allPaths = rowsToClear.flatMap((r) =>
         Array.isArray(r.photos) ? r.photos.map((p) => p.path).filter(Boolean) : []
       );
-      if (allPaths.length > 0) {
-        await supabase.storage.from('vault-files').remove(allPaths);
-      }
       const idsToDelete = rowsToClear.map((r) => r.id).filter(Boolean);
+
+      // Delete DB records first so failed DB deletion never leaves orphaned broken rows without photos
       if (idsToDelete.length > 0) {
         const { error: delErr } = await supabase.from('vault_items').delete().in('id', idsToDelete);
         if (delErr) throw delErr;
       }
-      setVaultRows((prev) => prev.filter((r) => r.category === '__DEVICES__' || r.category === '__MAASER_MANUAL__'));
+      if (allPaths.length > 0) {
+        await supabase.storage.from('vault-files').remove(allPaths).catch(() => {});
+      }
+
+      setVaultRows((prev) =>
+        prev.filter((r) => r.category === '__DEVICES__' || r.category === '__MAASER_MANUAL__')
+      );
+      writeStoredLockout(0, 0);
+      setVaultAttempts(0);
+      setVaultLockedUntil(0);
       setShowVaultResetConfirm(false);
       setVaultResetText('');
       setVaultError('');
@@ -310,7 +365,6 @@ export default function VaultSection({
     setCompressingPhotos(true);
     setVaultError('');
     try {
-      // Strictly sequential compression to prevent mobile Safari/Chrome RAM spikes
       const baseCount = newVaultDraftPhotos.length;
       for (let idx = 0; idx < files.length; idx++) {
         const { buffer, previewUrl } = await compressImageToBuffer(files[idx]);
@@ -342,7 +396,6 @@ export default function VaultSection({
       const itemId = crypto.randomUUID();
       const uploadedPhotos = [];
 
-      // Sequential per-file encryption (unique 12-byte random IV per attachment) & upload
       for (const draft of newVaultDraftPhotos) {
         const { iv, blob } = await encryptBytesWithKey(vaultKey, draft.buffer);
         const path = `${session.user.id}/${itemId}/${draft.id}.enc`;
@@ -395,7 +448,6 @@ export default function VaultSection({
       setNewVaultDraftPhotos([]);
       setShowAddVaultItem(false);
     } catch (err) {
-      // Roll back uploaded encrypted files if DB write failed so no orphaned .enc files remain
       if (uploadedPaths.length > 0) {
         await supabase.storage.from('vault-files').remove(uploadedPaths).catch(() => {});
       }
@@ -499,17 +551,18 @@ export default function VaultSection({
     setAddingExtraPhoto(true);
     setVaultError('');
     const uploadedPaths = [];
+    const addedMeta = [];
     const newUrls = [];
 
     try {
-      const existingPhotos = Array.isArray(targetItem.photos) ? [...targetItem.photos] : [];
+      const baseCount = Array.isArray(targetItem.photos) ? targetItem.photos.length : 0;
 
       for (let idx = 0; idx < files.length; idx++) {
         const { buffer } = await compressImageToBuffer(files[idx]);
         const { iv, blob } = await encryptBytesWithKey(vaultKey, buffer);
         const photoId = crypto.randomUUID();
         const path = `${session.user.id}/${targetItemId}/${photoId}.enc`;
-        const totalIndex = existingPhotos.length;
+        const totalIndex = baseCount + idx;
         const label =
           totalIndex === 0 ? 'Front' : totalIndex === 1 ? 'Back' : `Photo ${totalIndex + 1}`;
 
@@ -519,19 +572,32 @@ export default function VaultSection({
         if (upErr) throw upErr;
         uploadedPaths.push(path);
 
-        existingPhotos.push({ path, iv, label });
+        addedMeta.push({ path, iv, label });
         const { blob: decBlob, url } = await decryptBytesToBlobAndUrl(vaultKey, buffer, iv);
         newUrls.push({ label, url, blob: decBlob });
       }
 
+      // Re-fetch latest photos array so concurrent additions on another device aren't overwritten
+      const { data: latestRow, error: readErr } = await supabase
+        .from('vault_items')
+        .select('photos')
+        .eq('id', targetItemId)
+        .single();
+      if (readErr) throw readErr;
+
+      const mergedPhotos = [
+        ...(Array.isArray(latestRow?.photos) ? latestRow.photos : []),
+        ...addedMeta,
+      ];
+
       const { error: updErr } = await supabase
         .from('vault_items')
-        .update({ photos: existingPhotos })
+        .update({ photos: mergedPhotos })
         .eq('id', targetItemId);
       if (updErr) throw updErr;
 
       setVaultRows((prev) =>
-        prev.map((r) => (r.id === targetItemId ? { ...r, photos: existingPhotos } : r))
+        prev.map((r) => (r.id === targetItemId ? { ...r, photos: mergedPhotos } : r))
       );
       setDecryptedVaultView((prev) =>
         prev && activeVaultItemId === targetItemId
@@ -590,7 +656,6 @@ export default function VaultSection({
     }, 30000);
   };
 
-  // Synchronous File construction before navigator.share so iOS Safari transient user activation never expires
   const handleShareVaultPhotos = async (photosList, itemTitle, fallbackText = '') => {
     try {
       if (Array.isArray(photosList) && photosList.length > 0) {
@@ -612,7 +677,6 @@ export default function VaultSection({
           return;
         }
 
-        // Staggered desktop downloads so browsers don't block multiple rapid clicks
         files.forEach((file, idx) => {
           setTimeout(() => {
             const dlUrl = URL.createObjectURL(file);
