@@ -102,7 +102,9 @@ export default function VaultSection({
   const vaultPhotoInputRef = useRef(null);
   const vaultExtraPhotoInputRef = useRef(null);
   const openReqIdRef = useRef(0);
+  const lockGenRef = useRef(0);
   const copyTimerRef = useRef(null);
+  const lastCopiedSecretRef = useRef('');
 
   const revokePhotoList = (list) => {
     if (!Array.isArray(list)) return;
@@ -130,6 +132,53 @@ export default function VaultSection({
     });
   };
 
+  const clearCopiedClipboardIfUnchanged = async () => {
+    const secret = lastCopiedSecretRef.current;
+    lastCopiedSecretRef.current = '';
+    if (!secret || !navigator.clipboard?.writeText) return;
+    try {
+      if (navigator.clipboard.readText) {
+        const currentClip = await navigator.clipboard.readText();
+        if (currentClip !== secret) return;
+      }
+      await navigator.clipboard.writeText('');
+    } catch {
+      // Clipboard read/write may be restricted when tab is unfocused
+    }
+  };
+
+  const clearSensitiveVaultUiState = () => {
+    openReqIdRef.current += 1;
+    lockGenRef.current += 1;
+    if (copyTimerRef.current) {
+      clearTimeout(copyTimerRef.current);
+      copyTimerRef.current = null;
+    }
+    clearCopiedClipboardIfUnchanged();
+    setDecryptedVaultView((prev) => {
+      revokePhotoList(prev?.photoUrls);
+      return null;
+    });
+    setNewVaultDraftPhotos((prev) => {
+      revokeDraftList(prev);
+      return [];
+    });
+    setVaultPassInput('');
+    setVaultConfirmInput('');
+    setShowVaultPass(false);
+    setNewVaultCategory('Credit Cards');
+    setNewVaultTitle('');
+    setNewVaultNumber('');
+    setNewVaultNotes('');
+    setSelectedVaultCategory(null);
+    setActiveVaultItemId(null);
+    setShowAddVaultItem(false);
+    setConfirmDeleteVaultId(null);
+    setCopiedVaultField(false);
+    setShowVaultResetConfirm(false);
+    setVaultResetText('');
+  };
+
   useEffect(() => {
     if (!vaultLockedUntil || Date.now() >= vaultLockedUntil) {
       setLockoutSecondsLeft(0);
@@ -155,36 +204,13 @@ export default function VaultSection({
 
   useEffect(() => {
     if (!vaultKey) {
-      openReqIdRef.current += 1;
-      setDecryptedVaultView((prev) => {
-        revokePhotoList(prev?.photoUrls);
-        return null;
-      });
-      setNewVaultDraftPhotos((prev) => {
-        revokeDraftList(prev);
-        return [];
-      });
-      setVaultPassInput('');
-      setVaultConfirmInput('');
-      setSelectedVaultCategory(null);
-      setActiveVaultItemId(null);
-      setShowAddVaultItem(false);
-      setConfirmDeleteVaultId(null);
+      clearSensitiveVaultUiState();
     }
   }, [vaultKey]);
 
   useEffect(() => {
     return () => {
-      openReqIdRef.current += 1;
-      if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
-      setDecryptedVaultView((prev) => {
-        revokePhotoList(prev?.photoUrls);
-        return null;
-      });
-      setNewVaultDraftPhotos((prev) => {
-        revokeDraftList(prev);
-        return [];
-      });
+      clearSensitiveVaultUiState();
     };
   }, []);
 
@@ -199,22 +225,7 @@ export default function VaultSection({
   );
 
   const handleLockNow = () => {
-    openReqIdRef.current += 1;
-    setDecryptedVaultView((prev) => {
-      revokePhotoList(prev?.photoUrls);
-      return null;
-    });
-    setNewVaultDraftPhotos((prev) => {
-      revokeDraftList(prev);
-      return [];
-    });
-    setVaultPassInput('');
-    setVaultConfirmInput('');
-    setSelectedVaultCategory(null);
-    setActiveVaultItemId(null);
-    setShowAddVaultItem(false);
-    setConfirmDeleteVaultId(null);
-    setCopiedVaultField(false);
+    clearSensitiveVaultUiState();
     lockVaultImmediately();
   };
 
@@ -222,8 +233,8 @@ export default function VaultSection({
     e.preventDefault();
     if (vaultUnlocking) return;
     setVaultError('');
-    if (vaultPassInput.length < 4) {
-      setVaultError('Choose a passcode of at least 4 characters.');
+    if (vaultPassInput.length < 8) {
+      setVaultError('Choose a passcode of at least 8 characters (passphrase or longer PIN).');
       return;
     }
     if (vaultPassInput !== vaultConfirmInput) {
@@ -256,7 +267,9 @@ export default function VaultSection({
         error = retry.error;
       }
       if (error) throw error;
-      if (data?.length) setVaultRows((prev) => (prev.some((r) => r.id === data[0].id) ? prev : [...prev, ...data]));
+      if (data?.length) {
+        setVaultRows((prev) => (prev.some((r) => r.id === data[0].id) ? prev : [...prev, ...data]));
+      }
       setVaultKey(key);
       setVaultPassInput('');
       setVaultConfirmInput('');
@@ -320,38 +333,60 @@ export default function VaultSection({
   const handleResetVaultCompletely = async () => {
     if (vaultResetText.trim().toUpperCase() !== 'RESET' || !session?.user) return;
     try {
-      const { data: freshRows, error: fetchErr } = await supabase
-        .from('vault_items')
-        .select('id, category, photos');
+      const allowedResetCategories = new Set([
+        '__CONFIG__',
+        ...VAULT_CATEGORIES.map((c) => c.id),
+      ]);
+
+      let query = supabase.from('vault_items').select('id, category, photos');
+      query = activeHouseholdId
+        ? query.eq('household_id', activeHouseholdId)
+        : query.eq('user_id', session.user.id);
+
+      let { data: freshRows, error: fetchErr } = await query;
+      if (fetchErr && fetchErr.code === '42703' && activeHouseholdId) {
+        const retry = await supabase
+          .from('vault_items')
+          .select('id, category, photos')
+          .eq('user_id', session.user.id);
+        freshRows = retry.data;
+        fetchErr = retry.error;
+      }
       if (fetchErr) throw fetchErr;
 
       const sourceRows = Array.isArray(freshRows) ? freshRows : vaultRows;
-      const rowsToClear = sourceRows.filter(
-        (r) => r.category !== '__DEVICES__' && r.category !== '__MAASER_MANUAL__'
-      );
+      const rowsToClear = sourceRows.filter((r) => allowedResetCategories.has(r.category));
       const allPaths = rowsToClear.flatMap((r) =>
         Array.isArray(r.photos) ? r.photos.map((p) => p.path).filter(Boolean) : []
       );
       const idsToDelete = rowsToClear.map((r) => r.id).filter(Boolean);
 
-      // Delete DB records first so failed DB deletion never leaves orphaned broken rows without photos
       if (idsToDelete.length > 0) {
-        const { error: delErr } = await supabase.from('vault_items').delete().in('id', idsToDelete);
+        let delQuery = supabase.from('vault_items').delete().in('id', idsToDelete);
+        delQuery = activeHouseholdId
+          ? delQuery.eq('household_id', activeHouseholdId)
+          : delQuery.eq('user_id', session.user.id);
+
+        let { error: delErr } = await delQuery;
+        if (delErr && delErr.code === '42703' && activeHouseholdId) {
+          const retryDel = await supabase
+            .from('vault_items')
+            .delete()
+            .in('id', idsToDelete)
+            .eq('user_id', session.user.id);
+          delErr = retryDel.error;
+        }
         if (delErr) throw delErr;
       }
+
       if (allPaths.length > 0) {
         await supabase.storage.from('vault-files').remove(allPaths).catch(() => {});
       }
 
-      setVaultRows((prev) =>
-        prev.filter((r) => r.category === '__DEVICES__' || r.category === '__MAASER_MANUAL__')
-      );
+      setVaultRows((prev) => prev.filter((r) => !allowedResetCategories.has(r.category)));
       writeStoredLockout(0, 0);
       setVaultAttempts(0);
       setVaultLockedUntil(0);
-      setShowVaultResetConfirm(false);
-      setVaultResetText('');
-      setVaultError('');
       handleLockNow();
     } catch (err) {
       setVaultError(err.message || 'Could not reset Vault.');
@@ -361,13 +396,18 @@ export default function VaultSection({
   const handlePickVaultDraftPhotos = async (e) => {
     const files = Array.from(e.target.files || []);
     e.target.value = '';
-    if (!files.length || compressingPhotos) return;
+    if (!files.length || compressingPhotos || !vaultKey) return;
+    const startGen = lockGenRef.current;
     setCompressingPhotos(true);
     setVaultError('');
     try {
       const baseCount = newVaultDraftPhotos.length;
       for (let idx = 0; idx < files.length; idx++) {
         const { buffer, previewUrl } = await compressImageToBuffer(files[idx]);
+        if (lockGenRef.current !== startGen) {
+          if (previewUrl?.startsWith('blob:')) URL.revokeObjectURL(previewUrl);
+          return;
+        }
         const totalIndex = baseCount + idx;
         const defaultLabel =
           totalIndex === 0 ? 'Front' : totalIndex === 1 ? 'Back' : `Photo ${totalIndex + 1}`;
@@ -380,15 +420,20 @@ export default function VaultSection({
         setNewVaultDraftPhotos((prev) => [...prev, draftEntry]);
       }
     } catch (err) {
-      setVaultError(err.message || 'Could not process one or more photos.');
+      if (lockGenRef.current === startGen) {
+        setVaultError(err.message || 'Could not process one or more photos.');
+      }
     } finally {
-      setCompressingPhotos(false);
+      if (lockGenRef.current === startGen) {
+        setCompressingPhotos(false);
+      }
     }
   };
 
   const handleSaveVaultItem = async (e) => {
     e.preventDefault();
     if (!vaultKey || !newVaultTitle.trim() || savingVaultItem) return;
+    const startGen = lockGenRef.current;
     setSavingVaultItem(true);
     setVaultError('');
     const uploadedPaths = [];
@@ -397,6 +442,7 @@ export default function VaultSection({
       const uploadedPhotos = [];
 
       for (const draft of newVaultDraftPhotos) {
+        if (lockGenRef.current !== startGen) throw new Error('Vault locked during upload');
         const { iv, blob } = await encryptBytesWithKey(vaultKey, draft.buffer);
         const path = `${session.user.id}/${itemId}/${draft.id}.enc`;
         const { error: upErr } = await supabase.storage
@@ -410,6 +456,8 @@ export default function VaultSection({
           label: draft.label.trim() || 'Photo',
         });
       }
+
+      if (lockGenRef.current !== startGen) throw new Error('Vault locked during save');
 
       const encryptedPayload = await encryptJsonWithKey(vaultKey, {
         number: newVaultNumber.trim(),
@@ -439,27 +487,36 @@ export default function VaultSection({
       }
 
       if (error) throw error;
-      if (data?.length) setVaultRows((prev) => (prev.some((r) => r.id === data[0].id) ? prev : [data[0], ...prev]));
+      if (data?.length) {
+        setVaultRows((prev) => (prev.some((r) => r.id === data[0].id) ? prev : [data[0], ...prev]));
+      }
 
-      revokeDraftList(newVaultDraftPhotos);
-      setNewVaultTitle('');
-      setNewVaultNumber('');
-      setNewVaultNotes('');
-      setNewVaultDraftPhotos([]);
-      setShowAddVaultItem(false);
+      if (lockGenRef.current === startGen) {
+        revokeDraftList(newVaultDraftPhotos);
+        setNewVaultTitle('');
+        setNewVaultNumber('');
+        setNewVaultNotes('');
+        setNewVaultDraftPhotos([]);
+        setShowAddVaultItem(false);
+      }
     } catch (err) {
       if (uploadedPaths.length > 0) {
         await supabase.storage.from('vault-files').remove(uploadedPaths).catch(() => {});
       }
-      setVaultError(err.message || 'Could not encrypt & save item.');
+      if (lockGenRef.current === startGen) {
+        setVaultError(err.message || 'Could not encrypt & save item.');
+      }
     } finally {
-      setSavingVaultItem(false);
+      if (lockGenRef.current === startGen) {
+        setSavingVaultItem(false);
+      }
     }
   };
 
   const openVaultItem = async (item) => {
     if (!vaultKey) return;
     const reqId = ++openReqIdRef.current;
+    const startGen = lockGenRef.current;
     setActiveVaultItemId(item.id);
     setConfirmDeleteVaultId(null);
     setCopiedVaultField(false);
@@ -473,21 +530,21 @@ export default function VaultSection({
     const createdUrls = [];
     try {
       const textData = await decryptJsonWithKey(vaultKey, item.encrypted_payload);
-      if (openReqIdRef.current !== reqId) return;
+      if (openReqIdRef.current !== reqId || lockGenRef.current !== startGen) return;
 
       const photoUrls = [];
       const photosMeta = Array.isArray(item.photos) ? item.photos : [];
       let downloadFailedCount = 0;
 
       for (const p of photosMeta) {
-        if (openReqIdRef.current !== reqId) {
+        if (openReqIdRef.current !== reqId || lockGenRef.current !== startGen) {
           revokePhotoList(createdUrls);
           return;
         }
         const { data: fileBlob, error: dlErr } = await supabase.storage
           .from('vault-files')
           .download(p.path);
-        if (openReqIdRef.current !== reqId) {
+        if (openReqIdRef.current !== reqId || lockGenRef.current !== startGen) {
           revokePhotoList(createdUrls);
           return;
         }
@@ -496,12 +553,12 @@ export default function VaultSection({
           continue;
         }
         const buf = await fileBlob.arrayBuffer();
-        if (openReqIdRef.current !== reqId) {
+        if (openReqIdRef.current !== reqId || lockGenRef.current !== startGen) {
           revokePhotoList(createdUrls);
           return;
         }
         const { blob, url } = await decryptBytesToBlobAndUrl(vaultKey, buf, p.iv);
-        if (openReqIdRef.current !== reqId) {
+        if (openReqIdRef.current !== reqId || lockGenRef.current !== startGen) {
           URL.revokeObjectURL(url);
           revokePhotoList(createdUrls);
           return;
@@ -511,7 +568,7 @@ export default function VaultSection({
         photoUrls.push(entry);
       }
 
-      if (openReqIdRef.current !== reqId) {
+      if (openReqIdRef.current !== reqId || lockGenRef.current !== startGen) {
         revokePhotoList(createdUrls);
         return;
       }
@@ -531,11 +588,11 @@ export default function VaultSection({
       });
     } catch (err) {
       revokePhotoList(createdUrls);
-      if (openReqIdRef.current === reqId) {
+      if (openReqIdRef.current === reqId && lockGenRef.current === startGen) {
         setVaultError(err?.message || 'Could not decrypt item.');
       }
     } finally {
-      if (openReqIdRef.current === reqId) {
+      if (openReqIdRef.current === reqId && lockGenRef.current === startGen) {
         setDecryptingVaultItem(false);
       }
     }
@@ -548,6 +605,7 @@ export default function VaultSection({
     if (!files.length || !vaultKey || !targetItem || addingExtraPhoto) return;
 
     const targetItemId = targetItem.id;
+    const startGen = lockGenRef.current;
     setAddingExtraPhoto(true);
     setVaultError('');
     const uploadedPaths = [];
@@ -558,7 +616,10 @@ export default function VaultSection({
       const baseCount = Array.isArray(targetItem.photos) ? targetItem.photos.length : 0;
 
       for (let idx = 0; idx < files.length; idx++) {
+        if (lockGenRef.current !== startGen) throw new Error('Vault locked during upload');
         const { buffer } = await compressImageToBuffer(files[idx]);
+        if (lockGenRef.current !== startGen) throw new Error('Vault locked during upload');
+
         const { iv, blob } = await encryptBytesWithKey(vaultKey, buffer);
         const photoId = crypto.randomUUID();
         const path = `${session.user.id}/${targetItemId}/${photoId}.enc`;
@@ -573,38 +634,53 @@ export default function VaultSection({
         uploadedPaths.push(path);
 
         addedMeta.push({ path, iv, label });
-        const { blob: decBlob, url } = await decryptBytesToBlobAndUrl(vaultKey, buffer, iv);
+
+        // buffer is already the compressed unencrypted JPEG ArrayBuffer
+        const decBlob = new Blob([buffer], { type: 'image/jpeg' });
+        const url = URL.createObjectURL(decBlob);
         newUrls.push({ label, url, blob: decBlob });
       }
 
-      // Re-fetch latest photos array so concurrent additions on another device aren't overwritten
-      const { data: latestRow, error: readErr } = await supabase
-        .from('vault_items')
-        .select('photos')
-        .eq('id', targetItemId)
-        .single();
-      if (readErr) throw readErr;
+      if (lockGenRef.current !== startGen) throw new Error('Vault locked during save');
 
-      const mergedPhotos = [
-        ...(Array.isArray(latestRow?.photos) ? latestRow.photos : []),
-        ...addedMeta,
-      ];
+      let mergedPhotos = null;
 
-      const { error: updErr } = await supabase
-        .from('vault_items')
-        .update({ photos: mergedPhotos })
-        .eq('id', targetItemId);
-      if (updErr) throw updErr;
+      // Try atomic DB append RPC first if available, else fall back to deduplicated merge
+      const rpcRes = await supabase.rpc('append_vault_item_photos', {
+        p_item_id: targetItemId,
+        p_new_photos: addedMeta,
+      });
+
+      if (!rpcRes.error && Array.isArray(rpcRes.data)) {
+        mergedPhotos = rpcRes.data;
+      } else {
+        const { data: latestRow, error: readErr } = await supabase
+          .from('vault_items')
+          .select('photos')
+          .eq('id', targetItemId)
+          .single();
+        if (readErr) throw readErr;
+
+        const existing = Array.isArray(latestRow?.photos) ? latestRow.photos : [];
+        const seenPaths = new Set(existing.map((p) => p?.path).filter(Boolean));
+        mergedPhotos = [...existing, ...addedMeta.filter((p) => !seenPaths.has(p.path))];
+
+        const { error: updErr } = await supabase
+          .from('vault_items')
+          .update({ photos: mergedPhotos })
+          .eq('id', targetItemId);
+        if (updErr) throw updErr;
+      }
 
       setVaultRows((prev) =>
         prev.map((r) => (r.id === targetItemId ? { ...r, photos: mergedPhotos } : r))
       );
-      setDecryptedVaultView((prev) =>
-        prev && activeVaultItemId === targetItemId
-          ? { ...prev, photoUrls: [...prev.photoUrls, ...newUrls] }
-          : prev
-      );
-      if (activeVaultItemId !== targetItemId) {
+
+      if (lockGenRef.current === startGen && activeVaultItemId === targetItemId) {
+        setDecryptedVaultView((prev) =>
+          prev ? { ...prev, photoUrls: [...prev.photoUrls, ...newUrls] } : prev
+        );
+      } else {
         revokePhotoList(newUrls);
       }
     } catch (err) {
@@ -612,9 +688,13 @@ export default function VaultSection({
       if (uploadedPaths.length > 0) {
         await supabase.storage.from('vault-files').remove(uploadedPaths).catch(() => {});
       }
-      setVaultError(err.message || 'Could not attach additional photos.');
+      if (lockGenRef.current === startGen) {
+        setVaultError(err.message || 'Could not attach additional photos.');
+      }
     } finally {
-      setAddingExtraPhoto(false);
+      if (lockGenRef.current === startGen) {
+        setAddingExtraPhoto(false);
+      }
     }
   };
 
@@ -640,19 +720,44 @@ export default function VaultSection({
 
   const handleCopyVaultNumber = async (text) => {
     if (!text) return;
+    let copied = false;
     try {
-      await navigator.clipboard.writeText(text);
+      if (navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(text);
+        copied = true;
+      }
     } catch {
-      // Fallback copy if needed
+      copied = false;
     }
+
+    if (!copied) {
+      try {
+        const ta = document.createElement('textarea');
+        ta.value = text;
+        ta.setAttribute('readonly', '');
+        ta.style.position = 'fixed';
+        ta.style.opacity = '0';
+        document.body.appendChild(ta);
+        ta.select();
+        copied = document.execCommand('copy');
+        document.body.removeChild(ta);
+      } catch {
+        copied = false;
+      }
+    }
+
+    if (!copied) {
+      setVaultError('Could not copy to clipboard on this browser.');
+      return;
+    }
+
+    lastCopiedSecretRef.current = text;
     setCopiedVaultField(true);
     if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
     copyTimerRef.current = setTimeout(() => {
       setCopiedVaultField(false);
       copyTimerRef.current = null;
-      if (navigator.clipboard?.writeText) {
-        navigator.clipboard.writeText('').catch(() => {});
-      }
+      clearCopiedClipboardIfUnchanged();
     }, 30000);
   };
 
@@ -866,8 +971,8 @@ export default function VaultSection({
             <div>
               <h2 className="font-bold text-base">Create Vault Passcode</h2>
               <p className={`text-xs mt-1 ${subText}`}>
-                Scrambles your IDs, cards, and photos in your browser before saving. Keep a written
-                backup—it cannot be recovered if lost.
+                Scrambles your IDs, cards, and photos in your browser before saving (min 8
+                characters). Keep a written backup—it cannot be recovered if lost.
               </p>
             </div>
 
@@ -881,7 +986,7 @@ export default function VaultSection({
               <input
                 type={showVaultPass ? 'text' : 'password'}
                 required
-                placeholder="New passcode or PIN"
+                placeholder="New passcode (min 8 characters)"
                 value={vaultPassInput}
                 onChange={(e) => setVaultPassInput(e.target.value)}
                 className={`w-full rounded-xl px-3.5 py-3 pr-10 text-sm border focus:outline-none focus:border-emerald-500 ${

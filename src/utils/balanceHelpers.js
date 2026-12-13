@@ -11,9 +11,30 @@ export const VAULT_CATEGORIES = [
 export const sanitizeAmount = (val) => {
   if (typeof val === 'number') return Number.isFinite(val) ? val : 0;
   if (val === null || val === undefined) return 0;
-  const cleaned = String(val).replace(/[^\d.-]/g, '');
-  const num = parseFloat(cleaned);
+
+  let str = String(val).trim();
+  if (!str) return 0;
+
+  // Strip currency symbols and whitespace
+  str = str.replace(/[₪$€£\s]/g, '');
+
+  // Allow valid thousands-grouped numbers (e.g. 1,500 or 1,500.50) while rejecting malformed commas like 1,5
+  if (str.includes(',')) {
+    if (!/^[+-]?\d{1,3}(?:,\d{3})+(?:\.\d+)?$/.test(str)) return 0;
+    str = str.replace(/,/g, '');
+  }
+
+  // Strictly reject strings with letters, multiple decimals, scientific notation, etc.
+  if (!/^[+-]?(?:\d+(?:\.\d*)?|\.\d+)$/.test(str)) return 0;
+
+  const num = Number(str);
   return Number.isFinite(num) ? num : 0;
+};
+
+export const parseStrictPositiveAmount = (val, max = 1000000) => {
+  const num = sanitizeAmount(val);
+  if (!Number.isFinite(num) || num <= 0 || num > max) return null;
+  return Math.round(num * 100) / 100;
 };
 
 export const formatILS = (num) =>
@@ -51,7 +72,11 @@ export const formatDisplayDate = (isoStr) => {
 
 export const currentMonthKey = () => toLocalDateStr(new Date()).slice(0, 7);
 
-export const getClampedBillDueDay = (dueDay, year = new Date().getFullYear(), monthZeroIndexed = new Date().getMonth()) => {
+export const getClampedBillDueDay = (
+  dueDay,
+  year = new Date().getFullYear(),
+  monthZeroIndexed = new Date().getMonth()
+) => {
   const desired = Math.max(1, Math.min(31, parseInt(dueDay, 10) || 1));
   const lastDayOfMonth = new Date(year, monthZeroIndexed + 1, 0).getDate();
   return Math.min(desired, lastDayOfMonth);
@@ -168,7 +193,11 @@ export const compressImageToBase64 = (file) =>
     const img = new Image();
     img.onload = () => {
       try {
-        const { width, height } = getSafeCanvasDimensions(img.naturalWidth || img.width, img.naturalHeight || img.height, 1200);
+        const { width, height } = getSafeCanvasDimensions(
+          img.naturalWidth || img.width,
+          img.naturalHeight || img.height,
+          1200
+        );
         const canvas = document.createElement('canvas');
         canvas.width = width;
         canvas.height = height;
@@ -201,7 +230,11 @@ export const compressImageToBuffer = (file) =>
     const img = new Image();
     img.onload = () => {
       try {
-        const { width, height } = getSafeCanvasDimensions(img.naturalWidth || img.width, img.naturalHeight || img.height, 1600);
+        const { width, height } = getSafeCanvasDimensions(
+          img.naturalWidth || img.width,
+          img.naturalHeight || img.height,
+          1600
+        );
         const canvas = document.createElement('canvas');
         canvas.width = width;
         canvas.height = height;
